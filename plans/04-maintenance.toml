@@ -1,0 +1,18 @@
+# Layer 3b: maintenance on private copies (deleted afterwards). Needs 02-layouts-build.toml to have run.
+name = "maintenance"
+
+[[step]]
+id = "compact.10min"
+scenario = "maint.compact"
+variant = "10min_pkt"
+days = 1
+
+[[step]]
+id = "compact.1min"
+scenario = "maint.compact"    # the hard case: 247,680 files for one day
+variant = "1min_pkt"
+days = 1
+
+[[step]]
+scenario = "maint.commits"
+commits = 2000

@@ -1,0 +1,55 @@
+import pytest
+
+from s3stress import config, queries, s3 as s3mod
+from s3stress.runner import load_plan
+
+
+def test_config_rejects_same_source_and_scratch(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text('[s3]\n[s3.source]\nbucket="b"\nprefix="p"\n[s3.scratch]\nbucket="b"\nprefix="p"\n')
+    with pytest.raises(config.ConfigError):
+        config.load(str(p))
+
+
+def test_config_requires_prefix(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text('[s3]\n[s3.source]\nbucket="a"\nprefix="p"\n[s3.scratch]\nbucket="b"\nprefix=""\n')
+    with pytest.raises(config.ConfigError):
+        config.load(str(p))
+
+
+def test_guard_refuses_keys_outside_scratch_prefix(cfg):
+    sc = s3mod.Scratch(cfg)
+    for bad in ("other/key", "s3stressX/key", "s3stress/../escape", ""):
+        with pytest.raises(s3mod.GuardError):
+            sc.check(bad)
+    with pytest.raises(s3mod.GuardError):
+        sc.put("not-in-prefix", b"x")
+    with pytest.raises(s3mod.GuardError):
+        sc.delete_keys(["s3stress/ok", "elsewhere/no"])
+    assert sc.check("s3stress/runs/x") == "s3stress/runs/x"
+
+
+def test_digest_ignores_float_noise_but_not_values():
+    assert queries.digest([(1, 0.1 + 0.2)]) == queries.digest([(1, 0.3)])
+    assert queries.digest([(1, 0.3)]) != queries.digest([(1, 0.31)])
+    assert queries.digest([(1,), (2,)]) != queries.digest([(2,), (1,)])
+
+
+def test_plan_rejects_duplicate_step_ids(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text('[[step]]\nscenario="raw.net"\n[[step]]\nscenario="raw.net"\n')
+    with pytest.raises(ValueError):
+        load_plan(str(p))
+
+
+def test_shipped_plans_parse_and_name_real_scenarios():
+    import glob
+    import os
+    from s3stress.scenarios import load_all
+    reg = load_all()
+    plans = glob.glob(os.path.join(os.path.dirname(__file__), "..", "plans", "*.toml"))
+    assert plans
+    for path in plans:
+        for step in load_plan(path)["step"]:
+            assert step["scenario"] in reg, (path, step["scenario"])

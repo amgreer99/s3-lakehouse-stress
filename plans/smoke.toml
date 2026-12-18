@@ -1,0 +1,100 @@
+# A few minutes at toy sizes. Proves the harness works end to end; its numbers mean nothing.
+name = "smoke"
+
+[[step]]
+scenario = "raw.net"
+object_mib = 4
+concurrency = [1, 4]
+duration_s = 3
+
+[[step]]
+scenario = "raw.sizes"
+sizes_kib = [1, 256]
+concurrency = [1, 8]
+duration_s = 3
+
+[[step]]
+scenario = "raw.range"
+object_mib = 16
+range_kib = [64, 1024]
+concurrency = [1, 8]
+duration_s = 3
+
+[[step]]
+scenario = "raw.list"
+key_counts = [500, 2000]
+repeats = 2
+
+[[step]]
+scenario = "raw.ramp"
+object_kib = 64
+max = 8
+duration_s = 3
+seed_s = 2
+
+[[step]]
+scenario = "raw.soak"
+object_kib = 64
+concurrency = 4
+duration_s = 9
+interval_s = 3
+seed_s = 2
+
+[[step]]
+scenario = "layout.stage"
+days = 2
+
+[[step]]
+id = "variant.day_pkt"
+scenario = "layout.variant"
+variant = "day_pkt"
+chunk_minutes = 1440
+days = 1
+
+[[step]]
+id = "variant.hour"
+scenario = "layout.variant"
+variant = "hour_pkt"
+chunk_minutes = 60
+days = 1
+
+[[step]]
+id = "variant.10min"
+scenario = "layout.variant"
+variant = "10min_pkt"
+chunk_minutes = 10
+days = 1
+
+[[step]]
+id = "variant.day"
+scenario = "layout.variant"
+variant = "day"
+by_packet = false
+days = 1
+
+[[step]]
+scenario = "layout.build"
+variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt"]
+
+[[step]]
+scenario = "layout.query"
+variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt"]
+repeats = 2
+hive_naive = true
+
+[[step]]
+id = "layout.query.ops"
+scenario = "layout.query"
+profile = "ops"
+variants = ["base"]
+repeats = 1
+warm = false
+
+[[step]]
+scenario = "maint.compact"
+variant = "hour_pkt"
+days = 1
+
+[[step]]
+scenario = "maint.commits"
+commits = 20

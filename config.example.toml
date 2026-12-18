@@ -1,0 +1,49 @@
+# Copy to config.toml (which git ignores) and edit. Put NO credentials in this file.
+# Credentials come from the standard AWS chain: environment variables (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+# optionally AWS_SESSION_TOKEN) or named profiles in ~/.aws/credentials.
+
+[client]
+label = "vm"                    # where this client runs: "vm", "laptop", ... Stamped on every result row
+
+[s3]
+endpoint_url = "https://s3.example.internal"   # "" for public AWS S3
+region = "us-east-1"
+addressing_style = "path"       # "path" (https://host/bucket/key) or "virtual" (https://bucket.host/key)
+ca_bundle = ""                  # path to a PEM file if the endpoint uses a private certificate authority
+verify_tls = true
+
+[s3.source]                     # read-only golden dataset. Only `s3stress generate` ever writes here.
+bucket = "s3-prelaunch"
+prefix = "s3stress"
+profile = ""                    # AWS profile with READ access ("" = default credential chain)
+write_profile = ""              # AWS profile `generate` uses to write the dataset ("" = same as profile)
+
+[s3.scratch]                    # everything the tests write and delete lives under this prefix
+bucket = "s3-test-lakehouse"
+prefix = "s3stress"
+profile = ""                    # AWS profile with READ and WRITE access
+
+[dataset]                       # synthetic telemetry: 43 + 30 * bulk_packets channels at 1 Hz and 0.5 Hz
+name = "tlm5k"
+bulk_packets = 166              # 5,023 channels
+start = "2026-01-01T00:00:00Z"
+days = 270                      # about 100 GB at about 1.1 bytes a row [arithmetic]; `generate --days N` overrides
+seed = 0
+
+[local]
+work_dir = "work"               # local catalogs, DuckDB spill space, staging. Put it on fast local disk
+results_dir = "results"
+
+[profiles.full]                 # the whole machine: finds where the storage breaks
+threads = 0
+memory_limit = ""
+
+[profiles.ops]                  # imitates the smaller operational host: what ops will experience
+threads = 8
+memory_limit = "32GB"
+cpus = 8
+
+[limits]
+stop_error_rate = 0.02          # a load sweep stops once a step's error rate passes this
+max_concurrency = 256           # hard cap on parallel requests from this client
+plateau_gain = 0.05

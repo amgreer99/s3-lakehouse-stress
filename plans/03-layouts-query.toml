@@ -1,0 +1,20 @@
+# Layers 2 and 3a, the reading half: query every layout over every variant. READ ONLY.
+# Run it from the VM, then run the same file from the laptop (with [client] label = "laptop" in that machine's
+# config.toml), then `s3stress report <vm run> <laptop run>` puts the two side by side.
+name = "layouts-query"
+
+[[step]]
+id = "query.full"
+scenario = "layout.query"
+profile = "full"
+variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt", "1min_pkt"]
+repeats = 3
+hive_naive = true             # also run Hive without date/packet predicates on the cheap queries
+
+[[step]]
+id = "query.ops"
+scenario = "layout.query"     # the same queries with the client capped to the ops-sized profile
+profile = "ops"
+variants = ["base", "10min_pkt"]
+repeats = 3
+warm = false

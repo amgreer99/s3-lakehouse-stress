@@ -1,0 +1,45 @@
+# Layer 1: raw S3 behaviour from this client. No dataset needed. Roughly 1.5 to 2 hours with these settings.
+#
+# SHARED HARDWARE: this plan loads the storage hard. Run it in an agreed quiet window and tell the storage operator.
+# Sweeps stop on their own when the error rate passes [limits] stop_error_rate.
+# Peak scratch use: about (throughput x duration_s) per step, deleted after each step. At 1 GiB/s that is ~20 GiB.
+name = "raw"
+
+[[step]]
+scenario = "raw.net"          # run first: every later number is read against this ceiling
+object_mib = 64
+concurrency = [1, 2, 4, 8, 16, 32, 64]
+duration_s = 20
+
+[[step]]
+scenario = "raw.sizes"
+sizes_kib = [1, 64, 1024, 8192, 65536]
+concurrency = [1, 8, 32, 128]
+duration_s = 20
+
+[[step]]
+scenario = "raw.range"
+object_mib = 512
+range_kib = [64, 1024, 8192]
+concurrency = [1, 8, 32, 128]
+duration_s = 20
+
+[[step]]
+scenario = "raw.list"
+key_counts = [1000, 10000, 100000, 1000000]
+shapes = ["flat", "nested"]
+repeats = 3
+
+[[step]]
+scenario = "raw.ramp"
+object_kib = 1024
+start = 1
+max = 256
+duration_s = 30
+
+[[step]]
+scenario = "raw.soak"
+object_kib = 1024
+concurrency = 32              # set this to about half the parallelism where raw.ramp flattened
+duration_s = 3600
+interval_s = 60

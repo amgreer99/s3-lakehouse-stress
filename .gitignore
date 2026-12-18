@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+config.toml
+results/
+work/
+*.ducklake
+*.ducklake.wal
+.pytest_cache/

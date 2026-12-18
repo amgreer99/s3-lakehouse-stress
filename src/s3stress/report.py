@@ -1,0 +1,461 @@
+"""Turns one or more runs into report.html (charts and tables) and report.md (tables only).
+
+Give several run ids (for example the VM's and a laptop's) to see them side by side: every chart is drawn once per
+run under its client label, and a comparison table lines the clients up query by query.
+"""
+import html
+import json
+import math
+import os
+
+import duckdb
+
+from . import s3 as s3mod
+
+# Colour follows the layout, never its rank. Validated categorical slots, in fixed order.
+COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac",
+          "put": "#257de0", "get": "#f47230", "mixed": "#00b894", "range": "#f2a600", "flat": "#257de0", "nested": "#f47230"}
+ORDER = ["hive", "index", "ducklake", "iceberg", "hive_naive", "put", "get", "mixed", "range", "flat", "nested"]
+INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+LAYOUT_NAMES = {"hive": "Hive (no catalog)", "index": "Hive + index file", "ducklake": "DuckLake", "iceberg": "Iceberg",
+                "hive_naive": "Hive, no path predicates"}
+
+
+def publish(cfg, run_id):
+    sc = s3mod.Scratch(cfg)
+    d = os.path.join(cfg.results_dir, run_id)
+    n = 0
+    for name in ("records.jsonl", "state.json", "run.log"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            sc.cl.upload_file(p, sc.bucket, sc.key("results", run_id, name))
+            n += 1
+    return f"published {n} files to {sc.url('results', run_id)}"
+
+
+def fetch(cfg, run_id):
+    sc = s3mod.Scratch(cfg)
+    d = os.path.join(cfg.results_dir, run_id)
+    os.makedirs(d, exist_ok=True)
+    keys = sc.list(sc.key("results", run_id) + "/")
+    if not keys:
+        return f"no published results for {run_id} under {sc.url('results')}"
+    for k in keys:
+        sc.cl.download_file(sc.bucket, k, os.path.join(d, os.path.basename(k)))
+    return f"fetched {len(keys)} files into {d}"
+
+
+# ------------------------------------------------------------------ small formatting helpers
+
+def _n(v, digits=1):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    if isinstance(v, (int,)) or float(v).is_integer() and abs(v) >= 100:
+        return f"{int(v):,}"
+    if abs(v) >= 100:
+        return f"{v:,.0f}"
+    return f"{v:,.{digits}f}"
+
+
+def _size(b):
+    b = float(b or 0)
+    for unit, f in (("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)):
+        if b >= f:
+            return f"{b / f:g} {unit}"
+    return f"{b:g} B"
+
+
+def _table(headers, rows):
+    """(markdown, html) for one table."""
+    md = "| " + " | ".join(headers) + " |\n|" + "|".join("---" for _ in headers) + "|\n"
+    md += "".join("| " + " | ".join(str(c) for c in r) + " |\n" for r in rows)
+    h = "<table><thead><tr>" + "".join(f"<th>{html.escape(str(c))}</th>" for c in headers) + "</tr></thead><tbody>"
+    h += "".join("<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in r) + "</tr>" for r in rows) + "</tbody></table>"
+    return md, h
+
+
+def _ticks(lo, hi, log):
+    if log:
+        a, b = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+        return [10.0 ** e for e in range(a, b + 1)]
+    if hi <= lo:
+        hi = lo + 1
+    step = 10 ** math.floor(math.log10((hi - lo) / 4))
+    for m in (1, 2, 5, 10):
+        if (hi - lo) / (step * m) <= 6:
+            step *= m
+            break
+    t0 = math.floor(lo / step) * step
+    return [t0 + i * step for i in range(int((hi - t0) / step) + 2)]
+
+
+def _tick_label(v):
+    if v >= 1e6:
+        return f"{v / 1e6:g}M"
+    if v >= 1e3:
+        return f"{v / 1e3:g}k"
+    return f"{v:g}"
+
+
+def line_chart(title, series, xlabel, ylabel, logx=False, logy=False, width=540, height=300):
+    """Inline SVG line chart. series: {name: [(x, y), ...]}. One y axis; markers carry hover titles."""
+    series = {k: sorted((x, y) for x, y in v if x is not None and y is not None and (not logx or x > 0) and (not logy or y > 0))
+              for k, v in series.items()}
+    series = {k: v for k, v in series.items() if v}
+    if not series:
+        return ""
+    xs = [x for v in series.values() for x, _ in v]
+    ys = [y for v in series.values() for _, y in v]
+    xt = _ticks(min(xs), max(xs), logx)
+    yt = _ticks(min(ys) if logy else 0, max(ys), logy)
+    x0, x1, y0, y1 = (min(xt[0], min(xs)), max(xt[-1], max(xs)), yt[0], yt[-1])
+    if x1 == x0:
+        x1 = x0 + 1
+    ml, mr, mt, mb = 58, 16, 34, 44
+    pw, ph = width - ml - mr, height - mt - mb
+
+    def sx(x):
+        f = (math.log10(x) - math.log10(x0)) / (math.log10(x1) - math.log10(x0)) if logx else (x - x0) / (x1 - x0)
+        return ml + f * pw
+
+    def sy(y):
+        f = (math.log10(y) - math.log10(y0)) / (math.log10(y1) - math.log10(y0)) if logy else (y - y0) / (y1 - y0)
+        return mt + ph - f * ph
+    o = [f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{html.escape(title)}">',
+         f'<text x="{ml}" y="16" font-size="13" font-weight="600" fill="{INK}">{html.escape(title)}</text>']
+    for t in yt:
+        if y0 <= t <= y1:
+            o.append(f'<line x1="{ml}" x2="{ml + pw}" y1="{sy(t):.1f}" y2="{sy(t):.1f}" stroke="{GRID}" stroke-width="1"/>')
+            o.append(f'<text x="{ml - 6}" y="{sy(t) + 4:.1f}" font-size="11" fill="{INK2}" text-anchor="end">{_tick_label(t)}</text>')
+    for t in (xt if logx or len(set(xs)) > 8 else sorted(set(xs))):
+        if x0 <= t <= x1:
+            o.append(f'<text x="{sx(t):.1f}" y="{mt + ph + 16}" font-size="11" fill="{INK2}" text-anchor="middle">{_tick_label(t)}</text>')
+    o.append(f'<line x1="{ml}" x2="{ml + pw}" y1="{mt + ph}" y2="{mt + ph}" stroke="{AXIS}" stroke-width="1"/>')
+    o.append(f'<text x="{ml + pw / 2}" y="{height - 6}" font-size="11" fill="{INK2}" text-anchor="middle">{html.escape(xlabel)}</text>')
+    o.append(f'<text x="12" y="{mt + ph / 2}" font-size="11" fill="{INK2}" text-anchor="middle" '
+             f'transform="rotate(-90 12 {mt + ph / 2})">{html.escape(ylabel)}</text>')
+    names = sorted(series, key=lambda k: ORDER.index(k) if k in ORDER else 99)
+    for k in names:
+        c = COLORS.get(k, "#6a4ce2")
+        pts = series[k]
+        o.append(f'<polyline fill="none" stroke="{c}" stroke-width="2" stroke-linejoin="round" points="'
+                 + " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts) + '"/>')
+        for x, y in pts:
+            o.append(f'<circle cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="4" fill="{c}" stroke="#ffffff" stroke-width="2">'
+                     f'<title>{html.escape(LAYOUT_NAMES.get(k, k))}: {xlabel} {_n(x)}, {ylabel} {_n(y, 2)}</title></circle>')
+    o.append("</svg>")
+    legend = "".join(f'<span class="key"><i style="background:{COLORS.get(k, "#6a4ce2")}"></i>{html.escape(LAYOUT_NAMES.get(k, k))}</span>'
+                     for k in names) if len(names) > 1 else ""
+    return f'<figure>{"".join(o)}<figcaption>{legend}</figcaption></figure>'
+
+
+CSS = """
+body{font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:#191919;background:#f9f9f9;margin:0}
+main{max-width:1180px;margin:0 auto;padding:24px}
+h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:32px 0 6px;border-top:1px solid #e7e7e7;padding-top:20px}
+h3{font-size:14px;margin:18px 0 6px} p.q{color:#666;margin:0 0 10px}
+.tiles{display:flex;flex-wrap:wrap;gap:12px;margin:14px 0}
+.tile{background:#fff;border:1px solid #e7e7e7;border-radius:8px;padding:12px 16px;min-width:170px}
+.tile b{display:block;font-size:22px} .tile span{color:#666;font-size:12px}
+.grid{display:flex;flex-wrap:wrap;gap:12px}
+figure{background:#fff;border:1px solid #e7e7e7;border-radius:8px;margin:0;padding:10px}
+figcaption{font-size:12px;color:#666;padding:2px 0 0 58px}
+.key{margin-right:14px;white-space:nowrap}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+table{border-collapse:collapse;background:#fff;margin:8px 0 14px;font-size:13px}
+th,td{border:1px solid #e7e7e7;padding:4px 9px;text-align:right} th{background:#f3f3f3;font-weight:600}
+td:first-child,th:first-child{text-align:left}
+.warn{background:#fff4dc;border:1px solid #fbb315;border-radius:8px;padding:10px 14px;margin:10px 0}
+.ok{background:#e9f7ec;border:1px solid #0aac23;border-radius:8px;padding:10px 14px;margin:10px 0}
+.note{color:#666;font-size:12px}
+"""
+
+
+def report(cfg, run_ids, out=None):
+    con = duckdb.connect()
+    paths = []
+    states = {}
+    for rid in run_ids:
+        d = os.path.join(cfg.results_dir, rid)
+        p = os.path.join(d, "records.jsonl")
+        if not os.path.exists(p):
+            raise SystemExit(f"no records for run {rid} in {d}. `s3stress fetch {rid}` downloads a published run.")
+        paths.append(p)
+        with open(os.path.join(d, "state.json")) as f:
+            states[rid] = json.load(f)
+    lst = ", ".join(f"'{p}'" for p in paths)
+    con.execute(f"""CREATE TABLE r AS SELECT * FROM read_json([{lst}], format='newline_delimited', union_by_name=true,
+                    sample_size=-1, maximum_object_size=67108864)""")
+    have = {c[0] for c in con.execute("DESCRIBE r").fetchall()}
+
+    def q(sql, need=()):
+        if any(c not in have for c in need):
+            return []
+        return con.execute(sql).fetchall()
+
+    md, hl = [], []
+
+    def h2(t, question):
+        md.append(f"\n## {t}\n\n{question}\n")
+        hl.append(f"<h2>{html.escape(t)}</h2><p class='q'>{html.escape(question)}</p>")
+
+    def h3(t):
+        md.append(f"\n### {t}\n")
+        hl.append(f"<h3>{html.escape(t)}</h3>")
+
+    def table(headers, rows):
+        if rows:
+            m, h = _table(headers, rows)
+            md.append(m)
+            hl.append(h)
+
+    def charts(items):
+        items = [c for c in items if c]
+        if items:
+            hl.append('<div class="grid">' + "".join(items) + "</div>")
+
+    def note(t, cls="note"):
+        md.append(f"\n{t}\n")
+        hl.append(f'<p class="{cls}">{html.escape(t)}</p>' if cls == "note" else f'<div class="{cls}">{html.escape(t)}</div>')
+
+    title = "S3 stress and lakehouse layout report"
+    md.append(f"# {title}\n")
+    hl.append(f"<h1>{title}</h1>")
+    note("All data is synthetic. Every number comes from the runs listed below; nothing is estimated.")
+    table(["Run", "Client", "Host", "Cores", "RAM GiB", "Endpoint", "Steps done", "Steps failed"],
+          [[rid, s.get("client"), s["host"]["host"], s["host"]["cpus"], s["host"]["ram_gb"], s.get("endpoint"),
+            sum(1 for x in s["steps"].values() if x.get("status") == "done"),
+            sum(1 for x in s["steps"].values() if x.get("status") == "failed")] for rid, s in states.items()])
+
+    # ---- things the reader must know before trusting anything below
+    problems = []
+    for rid, s in states.items():
+        for sid, x in s["steps"].items():
+            if x.get("status") != "done":
+                problems.append(f"Run {rid}, step {sid}: {x.get('status')} {x.get('error', '')}")
+    for rid, n in q("SELECT run_id, count(*) FROM r WHERE client_limited GROUP BY 1", ["client_limited"]):
+        problems.append(f"Run {rid}: {n} load step(s) ran with the client above 85 % CPU. Those measured this client, "
+                        f"not the storage (marked * in the tables).")
+    for rid, v, qq in q("SELECT run_id, variant, query FROM r WHERE op = 'agreement' AND NOT agree", ["agree"]):
+        problems.append(f"Run {rid}: layouts returned DIFFERENT answers for {qq} on {v}. Ignore timings for that query.")
+    for rid, n in q("SELECT run_id, count(*) FROM r WHERE error IS NOT NULL GROUP BY 1", ["error"]):
+        problems.append(f"Run {rid}: {n} measurement(s) ended in an error (see the errors table at the end).")
+    for rid, n in q("SELECT run_id, count(*) FROM r WHERE op = 'stop' GROUP BY 1"):
+        problems.append(f"Run {rid}: {n} load sweep(s) stopped early (error limit or throughput plateau); see the notes.")
+    if problems:
+        note("Read first: " + " | ".join(problems), "warn")
+    else:
+        note("No failed steps, no client-limited load steps, and every layout returned identical answers.", "ok")
+
+    for rid in run_ids:
+        client = states[rid].get("client")
+        W = f"run_id = '{rid}'"
+        if len(run_ids) > 1:
+            md.append(f"\n---\n\n# Client: {client} (run {rid})\n")
+            hl.append(f"<h1 style='margin-top:36px'>Client: {html.escape(str(client))} <span class='note'>run {html.escape(rid)}</span></h1>")
+
+        # ---- headline tiles
+        tiles = []
+        for op, label in (("get", "Peak download"), ("put", "Peak upload")):
+            r_ = q(f"SELECT max(mib_per_s) FROM r WHERE {W} AND scenario = 'raw.net' AND op = '{op}'", ["mib_per_s"])
+            if r_ and r_[0][0]:
+                tiles.append((f"{_n(r_[0][0])} MiB/s", f"{label} (large objects)"))
+        r_ = q(f"SELECT max(ops_per_s) FROM r WHERE {W} AND scenario IN ('raw.sizes') AND op = 'get'", ["ops_per_s"])
+        if r_ and r_[0][0]:
+            tiles.append((f"{_n(r_[0][0])}/s", "Peak GET rate"))
+        r_ = q(f"SELECT max(keys_per_s) FROM r WHERE {W} AND op = 'list_all'", ["keys_per_s"])
+        if r_ and r_[0][0]:
+            tiles.append((f"{_n(r_[0][0])}/s", "Keys listed per second"))
+        r_ = q(f"SELECT min(concurrency) FROM r WHERE {W} AND n_errors > 0", ["n_errors"])
+        tiles.append((str(r_[0][0]) if r_ and r_[0][0] else "none", "Lowest parallelism with errors"))
+        md.append("\n" + " · ".join(f"**{a}** {b}" for a, b in tiles) + "\n")
+        hl.append('<div class="tiles">' + "".join(f'<div class="tile"><b>{html.escape(a)}</b><span>{html.escape(b)}</span></div>'
+                                                  for a, b in tiles) + "</div>")
+
+        # ---- raw S3
+        rows = q(f"""SELECT scenario, op, object_size, concurrency, ops_per_s, mib_per_s, p50_ms, p99_ms, max_ms, error_rate,
+                            client_cpu_pct, client_limited FROM r WHERE {W} AND scenario IN ('raw.net', 'raw.sizes', 'raw.range')
+                     AND op IN ('put', 'get', 'range') ORDER BY scenario, object_size, op, concurrency""", ["mib_per_s"])
+        if rows:
+            h2("Raw S3: throughput and latency", "How fast can this client move data, and how does latency respond to parallelism?")
+            net = [r_ for r_ in rows if r_[0] == "raw.net"]
+            charts([
+                line_chart("Link ceiling: throughput against parallel requests",
+                           {op: [(r_[3], r_[5]) for r_ in net if r_[1] == op] for op in ("put", "get")},
+                           "parallel requests", "MiB/s", logx=True),
+                line_chart("Large-object latency (p99) against parallel requests",
+                           {op: [(r_[3], r_[7]) for r_ in net if r_[1] == op] for op in ("put", "get")},
+                           "parallel requests", "p99 ms", logx=True)])
+            for scen, name in (("raw.net", "Link ceiling (large objects)"), ("raw.sizes", "Object size sweep"),
+                               ("raw.range", "Ranged reads inside one large object")):
+                rr = [r_ for r_ in rows if r_[0] == scen]
+                if rr:
+                    h3(name)
+                    table(["Op", "Size", "Parallel", "Ops/s", "MiB/s", "p50 ms", "p99 ms", "Max ms", "Errors %", "Client CPU %"],
+                          [[r_[1], _size(r_[2]), r_[3], _n(r_[4]), _n(r_[5]), _n(r_[6]), _n(r_[7]), _n(r_[8]),
+                            _n((r_[9] or 0) * 100, 2), _n(r_[10], 0) + ("*" if r_[11] else "")] for r_ in rr])
+
+        rows = q(f"""SELECT shape, n_keys, median(duration_s), median(keys_per_s), median(ms_per_page) FROM r
+                     WHERE {W} AND op = 'list_all' GROUP BY 1, 2 ORDER BY 1, 2""", ["keys_per_s"])
+        if rows:
+            h2("Raw S3: listing and deleting", "What does it cost to find out what is in the bucket as the key count grows?")
+            charts([line_chart("Time to list every key", {s: [(r_[1], r_[2]) for r_ in rows if r_[0] == s] for s in ("flat", "nested")},
+                               "keys under the prefix", "seconds", logx=True, logy=True)])
+            dele = dict(((a, b), c) for a, b, c in q(f"SELECT shape, n_keys, max(ops_per_s) FROM r WHERE {W} AND op = 'delete_batch' "
+                                                     f"AND scenario = 'raw.list' GROUP BY 1, 2", ["shape"]))
+            pop = dict(((a, b), c) for a, b, c in q(f"SELECT shape, n_keys, max(ops_per_s) FROM r WHERE {W} AND op = 'populate' "
+                                                    f"GROUP BY 1, 2", ["shape"]))
+            table(["Key shape", "Keys", "List all, s", "Keys listed/s", "ms per page of 1,000", "Tiny PUTs/s (64 parallel)", "Batch deletes/s"],
+                  [[r_[0], _n(r_[1]), _n(r_[2], 3), _n(r_[3]), _n(r_[4]), _n(pop.get((r_[0], r_[1]))), _n(dele.get((r_[0], r_[1])))]
+                   for r_ in rows])
+
+        rows = q(f"""SELECT concurrency, ops_per_s, mib_per_s, p50_ms, p99_ms, error_rate, n_throttled, client_cpu_pct, client_limited
+                     FROM r WHERE {W} AND scenario = 'raw.ramp' AND op = 'mixed' ORDER BY 1""", ["mib_per_s"])
+        if rows:
+            h2("Raw S3: ramp to saturation", "At what parallelism does mixed read/write throughput stop growing, or errors begin?")
+            charts([line_chart("Mixed load: throughput against parallel requests", {"mixed": [(r_[0], r_[2]) for r_ in rows]},
+                               "parallel requests", "MiB/s", logx=True),
+                    line_chart("Mixed load: p99 latency against parallel requests", {"mixed": [(r_[0], r_[4]) for r_ in rows]},
+                               "parallel requests", "p99 ms", logx=True)])
+            table(["Parallel", "Ops/s", "MiB/s", "p50 ms", "p99 ms", "Errors %", "Throttled", "Client CPU %"],
+                  [[r_[0], _n(r_[1]), _n(r_[2]), _n(r_[3]), _n(r_[4]), _n((r_[5] or 0) * 100, 2), r_[6],
+                    _n(r_[7], 0) + ("*" if r_[8] else "")] for r_ in rows])
+            for c, n_ in q(f"SELECT concurrency, note FROM r WHERE {W} AND scenario = 'raw.ramp' AND op = 'stop'", ["note"]):
+                note(f"The ramp stopped at {c} parallel requests: {n_}.")
+
+        rows = q(f"""SELECT "interval", mib_per_s, p50_ms, p99_ms, max_ms, error_rate FROM r
+                     WHERE {W} AND scenario = 'raw.soak' AND op = 'mixed' ORDER BY 1""", ["interval"])
+        if rows:
+            h2("Raw S3: soak", "Is performance steady over time, or does it drift and spike?")
+            charts([line_chart("Throughput per interval", {"mixed": [(r_[0] + 1, r_[1]) for r_ in rows]}, "interval", "MiB/s"),
+                    line_chart("p99 latency per interval", {"mixed": [(r_[0] + 1, r_[3]) for r_ in rows]}, "interval", "p99 ms")])
+            v = [r_[1] for r_ in rows]
+            mean = sum(v) / len(v)
+            sd = (sum((x - mean) ** 2 for x in v) / len(v)) ** 0.5
+            note(f"{len(rows)} intervals. Throughput mean {_n(mean)} MiB/s, lowest {_n(min(v))}, highest {_n(max(v))}, "
+                 f"variation {_n(100 * sd / mean if mean else 0)} % of the mean. Worst single request {_n(max(r_[4] for r_ in rows))} ms.")
+
+        # ---- layouts
+        rows = q(f"""SELECT variant, layout, query, any_value(n_files), any_value(chunk_minutes), median(wall_s) * 1000,
+                            median(planner_s) * 1000, median(http_requests), median(http_list), median(http_bytes_in) / 1e6,
+                            any_value(profile), any_value(days)
+                     FROM r WHERE {W} AND op = 'query' AND mode = 'cold' AND error IS NULL AND phase IS NULL
+                     GROUP BY variant, layout, query, step ORDER BY query, any_value(n_files), layout"""
+                 if "phase" in have and "error" in have else
+                 f"""SELECT variant, layout, query, any_value(n_files), any_value(chunk_minutes), median(wall_s) * 1000,
+                            median(planner_s) * 1000, median(http_requests), median(http_list), median(http_bytes_in) / 1e6,
+                            any_value(profile), any_value(days)
+                     FROM r WHERE {W} AND op = 'query' AND mode = 'cold'
+                     GROUP BY variant, layout, query, step ORDER BY query, any_value(n_files), layout""", ["mode", "wall_s"])
+        if rows:
+            h2("Layouts: the same files found four ways",
+               "With identical data files, what does each way of finding them cost, and how does that change as files get smaller and more numerous?")
+            note("Cold runs (DuckDB caches off), median of the repeats. Hive queries include the date and packet path "
+                 "predicates a careful client would add; 'Hive, no path predicates' shows what happens without them. "
+                 "The DuckLake catalog here is a local DuckDB file, so its lookups do not cross the network.")
+            titles = dict(q(f"SELECT DISTINCT query, title FROM r WHERE {W} AND op = 'query' AND title IS NOT NULL", ["title"]))
+            profs = sorted({r_[10] for r_ in rows})
+            for prof in profs:
+                pr = [r_ for r_ in rows if r_[10] == prof]
+                if len(profs) > 1:
+                    h3(f"Client profile: {prof}")
+                multi = len({r_[0] for r_ in pr}) > 1
+                for qid in sorted({r_[2] for r_ in pr}):
+                    qr = [r_ for r_ in pr if r_[2] == qid]
+                    h3(f"{qid}: {titles.get(qid, '')}")
+                    if multi:
+                        # Only variants covering the same number of days are comparable on one curve.
+                        by_days = {}
+                        for r_ in qr:
+                            by_days.setdefault(r_[11], set()).add(r_[0])
+                        d_best = max(by_days, key=lambda d: len(by_days[d]))
+                        cr = [r_ for r_ in qr if r_[11] == d_best]
+                        lays = sorted({r_[1] for r_ in cr})
+                        if len(by_days[d_best]) > 1:
+                            charts([line_chart(f"Wall time against number of files ({d_best} days of data)",
+                                               {l: [(r_[3], r_[5]) for r_ in cr if r_[1] == l] for l in lays},
+                                               "data files in the table", "ms", logx=True, logy=True),
+                                    line_chart(f"S3 requests against number of files ({d_best} days of data)",
+                                               {l: [(r_[3], max(r_[7] or 0, 0.5)) for r_ in cr if r_[1] == l] for l in lays},
+                                               "data files in the table", "requests", logx=True, logy=True)])
+                    table(["Variant", "Days", "Files", "Layout", "Wall ms", "Planning ms", "Requests", "of which LIST", "MB read"],
+                          [[r_[0], r_[11], _n(r_[3]), LAYOUT_NAMES.get(r_[1], r_[1]), _n(r_[5]), _n(r_[6]), _n(r_[7], 0), _n(r_[8], 0), _n(r_[9], 2)]
+                           for r_ in qr])
+            op_rows = q(f"""SELECT variant, layout, median(open_s) * 1000, median(http_requests) FROM r
+                            WHERE {W} AND op = 'open' AND mode = 'cold' GROUP BY 1, 2 ORDER BY 1, 2""", ["open_s"])
+            if op_rows:
+                h3("Cost of connecting, before the first query")
+                table(["Variant", "Layout", "Open ms", "Requests"], [[a, LAYOUT_NAMES.get(b, b), _n(c), _n(d, 0)] for a, b, c, d in op_rows])
+            b_rows = q(f"""SELECT variant, layout, n_files, data_bytes, metadata_bytes, duration_s FROM r
+                           WHERE {W} AND op = 'build_layout' AND scenario = 'layout.build' ORDER BY n_files, layout""", ["metadata_bytes"])
+            if b_rows:
+                h3("Cost of building each layout's metadata")
+                table(["Variant", "Layout", "Files", "Data GB", "Metadata bytes", "Build s"],
+                      [[a, LAYOUT_NAMES.get(b, b), _n(c), _n(d / 1e9, 3), _n(e), _n(f, 1)] for a, b, c, d, e, f in b_rows])
+            v_rows = q(f"""SELECT variant, chunk_minutes, n_files, bytes, rows, duration_s FROM r
+                           WHERE {W} AND op = 'rewrite_variant' AND n_files > 0 ORDER BY n_files""", ["chunk_minutes"])
+            if v_rows:
+                h3("Cost of re-cutting the data (repartitioning)")
+                table(["Variant", "Minutes per file", "Files written", "GB", "Bytes per row", "Seconds", "M rows/s"],
+                      [[a, b, _n(c), _n(d / 1e9, 3), _n(d / e if e else 0, 2), _n(f, 1), _n(e / f / 1e6 if f else 0, 2)] for a, b, c, d, e, f in v_rows])
+
+        # ---- maintenance
+        rows = q(f"""SELECT layout, duration_s, files_before, reads_ok, reads_wrong, reads_failed, p50_ms, max_ms, note, first_error
+                     FROM r WHERE {W} AND op = 'compact' ORDER BY layout""", ["reads_wrong"])
+        if rows:
+            h2("Maintenance: compaction with a reader running",
+               "What does it cost to compact small files back into large ones, and does a reader ever see a wrong or failed result meanwhile?")
+            st = {(a, b): (c, d) for a, b, c, d in q(f"SELECT layout, phase, data_objects, bytes FROM r WHERE {W} AND op = 'storage'", ["phase"])}
+            table(["Layout", "Compaction s", "Data files before", "after", "GB before", "at peak", "after cleanup",
+                   "Reads ok", "Reads WRONG", "Reads FAILED", "Reader p50 ms", "Reader max ms"],
+                  [[LAYOUT_NAMES.get(r_[0], r_[0]), _n(r_[1], 1), _n(r_[2]), _n(st.get((r_[0], "after"), (None,))[0]),
+                    _n(st.get((r_[0], "before"), (0, 0))[1] / 1e9, 3), _n(st.get((r_[0], "peak"), (0, 0))[1] / 1e9, 3) if (r_[0], "peak") in st else "",
+                    _n(st.get((r_[0], "after"), (0, 0))[1] / 1e9, 3), r_[3], r_[4], r_[5], _n(r_[6]), _n(r_[7])] for r_ in rows])
+            for r_ in rows:
+                note(f"{LAYOUT_NAMES.get(r_[0], r_[0])}: {r_[8]}." + (f" First reader error: {r_[9]}" if r_[9] else ""))
+            qa = q(f"""SELECT layout, query, phase, median(wall_s) * 1000, median(http_requests), median(http_bytes_in) / 1e6 FROM r
+                       WHERE {W} AND op = 'query' AND phase IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 2, 1, 3 DESC""", ["phase"])
+            if qa:
+                h3("Query cost before and after compaction")
+                table(["Query", "Layout", "Phase", "Wall ms", "Requests", "MB read"],
+                      [[b, LAYOUT_NAMES.get(a, a), c, _n(d), _n(e, 0), _n(f, 2)] for a, b, c, d, e, f in qa])
+        rows = q(f"SELECT layout, commit_index, p50_ms FROM r WHERE {W} AND op = 'commit_window' ORDER BY 1, 2", ["commit_index"])
+        if rows:
+            h2("Maintenance: many small commits", "Does adding one small file at a time get slower as commits pile up, and how much metadata is left behind?")
+            charts([line_chart("Commit time as commits accumulate", {l: [(r_[1], r_[2]) for r_ in rows if r_[0] == l] for l in sorted({r_[0] for r_ in rows})},
+                               "commits so far", "median ms per commit", logy=True)])
+            s_rows = q(f"""SELECT layout, commits, first_ms, last_ms, total_s, metadata_bytes, count_wall_s * 1000, count_http_requests
+                           FROM r WHERE {W} AND op = 'commits_summary' ORDER BY 1""", ["first_ms"])
+            table(["Layout", "Commits", "First ms", "Last ms", "Total s", "Metadata bytes", "Count query ms after", "Requests"],
+                  [[LAYOUT_NAMES.get(a, a), b, _n(c), _n(d), _n(e, 1), _n(f), _n(g), _n(h, 0)] for a, b, c, d, e, f, g, h in s_rows])
+
+    # ---- clients side by side
+    if len(run_ids) > 1:
+        rows = q("""SELECT query, layout, variant, client, median(wall_s) * 1000 FROM r
+                    WHERE op = 'query' AND mode = 'cold' GROUP BY 1, 2, 3, 4 ORDER BY 1, 3, 2, 4""", ["mode", "wall_s"])
+        if rows:
+            h2("Clients side by side", "How much does where the client runs change each layout's query time?")
+            clients = sorted({r_[3] for r_ in rows})
+            piv = {}
+            for a, b, c, d, e in rows:
+                piv.setdefault((a, c, b), {})[d] = e
+            table(["Query", "Variant", "Layout"] + [f"{c} ms" for c in clients] + ([f"{clients[-1]} / {clients[0]}"] if len(clients) == 2 else []),
+                  [[k[0], k[1], LAYOUT_NAMES.get(k[2], k[2])] + [_n(v.get(c)) for c in clients]
+                   + ([_n(v[clients[-1]] / v[clients[0]], 2) + "x"] if len(clients) == 2 and all(c in v for c in clients) and v[clients[0]] else
+                      ([""] if len(clients) == 2 else [])) for k, v in sorted(piv.items())])
+        rows = q("SELECT client, op, max(mib_per_s) FROM r WHERE scenario = 'raw.net' AND op IN ('put', 'get') GROUP BY 1, 2 ORDER BY 2, 1", ["mib_per_s"])
+        if rows:
+            table(["Client", "Op", "Peak MiB/s (large objects)"], [[a, b, _n(c)] for a, b, c in rows])
+
+    rows = q("SELECT run_id, step, layout, variant, query, error FROM r WHERE error IS NOT NULL LIMIT 50", ["error"])
+    if rows:
+        h2("Errors", "Measurements that failed, so they are not silently missing above.")
+        table(["Run", "Step", "Layout", "Variant", "Query", "Error"], [[a, b, c or "", d or "", e or "", (f or "")[:160]] for a, b, c, d, e, f in rows])
+
+    out = out or os.path.join(cfg.results_dir, run_ids[0] if len(run_ids) == 1 else "compare-" + "-vs-".join(run_ids))
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("\n".join(md) + "\n")
+    with open(os.path.join(out, "report.html"), "w") as f:
+        f.write(f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>{title}</title><style>{CSS}</style></head>"
+                f"<body><main>{''.join(hl)}</main></body></html>")
+    return f"wrote {os.path.join(out, 'report.html')} and report.md"
