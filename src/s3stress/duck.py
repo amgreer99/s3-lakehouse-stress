@@ -9,6 +9,7 @@ import urllib.parse
 import duckdb
 
 from . import s3 as s3mod
+from .resources import process_cpu_s, rss_bytes
 
 EXTENSIONS = ("httpfs", "ducklake", "avro", "iceberg")
 
@@ -113,7 +114,12 @@ def http_stats(con):
 
 
 def timed(con, sql, fetch=True):
-    """Run one statement. Returns (rows or None, measurements): wall time, planner time, request counts."""
+    """Run one statement. Returns (rows or None, measurements): wall time, planner time, request counts, and what
+    it cost this process: CPU seconds (user + system, every DuckDB thread), cores kept busy, DuckDB's peak buffer
+    memory and spill-to-disk size, and resident memory afterwards.
+
+    cpu_s is a process-wide delta, so it is only this statement's cost when nothing else runs in the process
+    (true in the query scenarios, where each reader has its own process or runs alone)."""
     prof = os.path.join(con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0], f"prof_{os.getpid()}.json")
     os.makedirs(os.path.dirname(prof), exist_ok=True)
     if os.path.exists(prof):
@@ -121,12 +127,14 @@ def timed(con, sql, fetch=True):
     http_reset(con)
     con.execute("PRAGMA enable_profiling = 'json'")
     con.execute(f"PRAGMA profiling_output = '{prof}'")
+    c0 = process_cpu_s()
     t0 = time.perf_counter()
     cur = con.execute(sql)
     rows = cur.fetchall() if fetch else None
     wall = time.perf_counter() - t0
+    cpu = process_cpu_s() - c0
     con.execute("PRAGMA disable_profiling")
-    m = dict(wall_s=wall)
+    m = dict(wall_s=wall, cpu_s=cpu, cores_used=cpu / wall if wall > 0 else 0.0, rss_bytes=rss_bytes())
     try:
         with open(prof) as f:
             p = json.load(f)
@@ -135,6 +143,11 @@ def timed(con, sql, fetch=True):
         q = p.get("query", {})
         m["rows_scanned"] = int(q.get("total_rows_scanned", 0))
         m["row_groups_scanned"] = int(q.get("total_row_groups_scanned", 0))
+        m["operator_cpu_s"] = float(q.get("cpu_time", 0.0))
+        sysm = p.get("system", {})
+        m["peak_buffer_bytes"] = int(sysm.get("peak_buffer_memory", 0))
+        m["peak_temp_bytes"] = int(sysm.get("peak_temp_dir_size", 0))
+        m["blocked_thread_s"] = float(sysm.get("blocked_thread_time", 0.0))
     except (OSError, ValueError):
         pass
     m.update(http_stats(con))

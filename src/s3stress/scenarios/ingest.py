@@ -9,6 +9,10 @@ Policies, written "<layout>:<policy>" in the plan:
   compact   every `compact_every` flushes, the files since the last compaction are rewritten as one file per packet
   inline    DuckLake only: flushed rows are inserted into the catalog database, not written as files, and every
             `compact_every` flushes the inlined rows are flushed to Parquet files in one go
+  inline_part  DuckLake only, not in the default set: as inline, with the table partitioned by packet, so the
+            flush writes one file per packet and never mixes packets in a file. (Files registered with
+            ducklake_add_data_files cannot join a partitioned table under this key layout, so "compact" cannot be
+            partitioned the same way; its merged files mix packets.)
 
 So "compact" pays twice (write small, rewrite big) and "inline" pays once but loads the catalog database.
 Judge inlining with a Postgres catalog ([catalog] ducklake_postgres): with the local-file catalog the inlined rows
@@ -81,12 +85,15 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
     schema_tbl = stream[probe_pkt][0]
 
     con = tbl = reader = None
+    inline = policy in ("inline", "inline_part")
     if layout == "ducklake":
         con = duck.connect(cfg, profile=profile, extensions=("httpfs", "ducklake"))
         lake.ducklake_drop(cfg, tmp, con)
-        lake.attach_ducklake(con, cfg, sc, tmp, inline_rows=max(100_000, rows_per_flush * 4) if policy == "inline" else 0)
+        lake.attach_ducklake(con, cfg, sc, tmp, inline_rows=max(100_000, rows_per_flush * 4) if inline else 0)
         con.register("schema_tbl", schema_tbl)
         con.execute(f"CREATE TABLE lake.telemetry AS SELECT {lake.COLUMNS} FROM schema_tbl LIMIT 0")
+        if policy == "inline_part":
+            con.execute("ALTER TABLE lake.telemetry SET PARTITIONED BY (packet)")
     else:
         if layout == "iceberg":
             from pyiceberg.transforms import DayTransform, IdentityTransform
@@ -161,7 +168,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
 
     def maintain(i):
         nonlocal files, pending
-        if policy == "inline":
+        if inline:
             con.execute("CALL ducklake_flush_inlined_data('lake')")
             return "ducklake_flush_inlined_data"
         if not pending:
@@ -209,7 +216,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
         with cf.ThreadPoolExecutor(min(32, len(packets))) as ex:
             for i in range(n_flush):
                 t0 = time.perf_counter()
-                if policy == "inline":
+                if inline:
                     flush_tbl = pa.concat_tables([stream[k][i] for k in packets])
                     con.register("flush_tbl", flush_tbl)
                     con.execute(f"INSERT INTO lake.telemetry SELECT {lake.COLUMNS} FROM flush_tbl")
@@ -227,7 +234,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
                         tbl.add_files(urls, check_duplicate_files=False)
                 commit_lat.append(time.perf_counter() - t0)
                 ch_rows += int((stream[probe_pkt][i].column("channel_id").to_numpy() == probe_ch).sum())
-                if policy in ("compact", "inline") and (i + 1) % compact_every == 0:
+                if policy in ("compact", "inline", "inline_part") and (i + 1) % compact_every == 0:
                     observe()
                     t0 = time.perf_counter()
                     how = maintain(i)
@@ -273,8 +280,9 @@ def ingest(run, p):
             f"{sum(t[0].num_rows for t in stream.values()):,} rows a flush")
     for pol in p.get("policies", DEFAULT_POLICIES):
         layout, _, policy = pol.partition(":")
-        if layout not in lake.LAYOUTS or policy not in ("none", "compact", "inline") or (policy == "inline" and layout != "ducklake"):
-            raise ValueError(f"bad policy {pol!r}: use <layout>:<none|compact>, or ducklake:inline")
+        if layout not in lake.LAYOUTS or policy not in ("none", "compact", "inline", "inline_part") \
+                or (policy.startswith("inline") and layout != "ducklake"):
+            raise ValueError(f"bad policy {pol!r}: use <layout>:<none|compact>, ducklake:inline or ducklake:inline_part")
         try:
             _one(run, p, layout, policy, stream, day0, n_flush, days[0]["date"], p["_profile"])
         except Exception as e:

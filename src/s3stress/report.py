@@ -13,16 +13,18 @@ import duckdb
 from . import s3 as s3mod
 
 # Colour follows the layout, never its rank. Validated categorical slots, in fixed order.
-COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac",
+COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac", "hive_direct": "#008a17",
           "put": "#257de0", "get": "#f47230", "mixed": "#00b894", "range": "#f2a600", "flat": "#257de0", "nested": "#f47230"}
 POLICY_COLORS = {"hive:none": "#257de0", "hive:compact": "#f47230", "index:compact": "#00b894", "ducklake:none": "#f2a600",
                  "ducklake:compact": "#ee7fac", "ducklake:inline": "#008a17", "iceberg:none": "#6a4ce2",
                  "iceberg:compact": "#ec4647"}
+POLICY_EXTRA = {"ducklake:inline_part": "#8a8a8a"}      # outside the default set; neutral, so the eight hues stay fixed
 COLORS.update(POLICY_COLORS)
-ORDER = list(POLICY_COLORS) + ["hive", "index", "ducklake", "iceberg", "hive_naive", "put", "get", "mixed", "range", "flat", "nested"]
+COLORS.update(POLICY_EXTRA)
+ORDER = list(POLICY_COLORS) + list(POLICY_EXTRA) + ["hive", "index", "ducklake", "iceberg", "hive_naive", "hive_direct", "put", "get", "mixed", "range", "flat", "nested"]
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 LAYOUT_NAMES = {"hive": "Hive (no catalog)", "index": "Hive + index file", "ducklake": "DuckLake", "iceberg": "Iceberg",
-                "hive_naive": "Hive, no path predicates"}
+                "hive_naive": "Hive, no path predicates", "hive_direct": "Hive, computed paths"}
 
 
 GROUP_NAMES = {"packet": "one packet", "all": "every channel", "channel": "one channel"}
@@ -78,6 +80,16 @@ def _size(b):
         if b >= f:
             return f"{b / f:g} {unit}"
     return f"{b:g} B"
+
+
+def _bytes(b):
+    if b is None:
+        return ""
+    b = float(b)
+    for unit, f in (("TiB", 2**40), ("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10)):
+        if abs(b) >= f:
+            return f"{b / f:,.2f} {unit}"
+    return f"{b:,.0f} B"
 
 
 def _table(headers, rows):
@@ -365,7 +377,8 @@ def report(cfg, run_ids, out=None):
             h2("Layouts: the same files found four ways",
                "With identical data files, what does each way of finding them cost, and how does that change as files get smaller and more numerous?")
             note("Cold runs (DuckDB caches off), median of the repeats. Hive queries include the date and packet path "
-                 "predicates a careful client would add; 'Hive, no path predicates' shows what happens without them. "
+                 "predicates a careful client would add; 'Hive, no path predicates' shows what happens without them. 'Hive, computed paths' is a client that builds "
+                 "the directory names itself from the channel or packet and the dates, and lists only those directories. "
                  "The DuckLake catalog here is a local DuckDB file, so its lookups do not cross the network.")
             titles = dict(q(f"SELECT DISTINCT query, title FROM r WHERE {W} AND op = 'query' AND title IS NOT NULL", ["title"]))
             profs = sorted({r_[10] for r_ in rows})
@@ -492,6 +505,121 @@ def report(cfg, run_ids, out=None):
                 note(f"{a}: {b} history probe(s) returned the WRONG row count. Do not trust this policy's timings.", "warn")
             for a, b in q(f"SELECT DISTINCT layout || ':' || policy, note FROM r WHERE {W} AND op = 'ingest_maint' AND note IS NOT NULL", ["note"]):
                 note(f"{a}: {b}.")
+
+        # ---- catalog growth
+        rows = q(f"""SELECT variant, layout, days, n_files, metadata_bytes, data_bytes, add_s, "group", period_days, chunk_minutes,
+                            catalog FROM r WHERE {W} AND op = 'catalog_growth' ORDER BY variant, layout, days""", ["add_s"])
+        if rows:
+            h2("Catalog growth: size against days of data, by partitioning strategy",
+               "How large does each layout's metadata become per day of data, and how does the partitioning strategy change that?")
+            kind = next((r_[10] for r_ in rows if r_[10]), "file")
+            note(f"Each layout's metadata was built one day at a time over the same data files (one commit a day). "
+                 f"Index = the sidecar file; DuckLake = the catalog ({'Postgres schema, tables and indexes' if kind == 'postgres' else 'DuckDB file'}); "
+                 f"Iceberg = every metadata object in the bucket (snapshots are kept, none expired). Hive has no metadata. "
+                 f"Sizes at each day are [measured]; the per-year column is [arithmetic]: growth per day between the "
+                 f"first and last day measured, times 365.")
+            vs = sorted({r_[0] for r_ in rows}, key=lambda v: max(r_[3] for r_ in rows if r_[0] == v))
+            charts([line_chart(f"{v}: metadata size against days of data",
+                               {l: [(r_[2], r_[4] / 2**20) for r_ in rows if r_[0] == v and r_[1] == l] for l in ("index", "ducklake", "iceberg")},
+                               "days of data", "MiB") for v in vs if len({r_[2] for r_ in rows if r_[0] == v}) > 1])
+            out_rows = []
+            for v in vs:
+                for l in ("hive", "index", "ducklake", "iceberg"):
+                    rr = [r_ for r_ in rows if r_[0] == v and r_[1] == l]
+                    if not rr:
+                        continue
+                    a, b = rr[0], rr[-1]
+                    per_day = (b[4] - a[4]) / (b[2] - a[2]) if b[2] > a[2] else b[4] / max(1, b[2])
+                    out_rows.append([v, GROUP_NAMES.get(b[7], b[7]), _span(b[8], b[9]), LAYOUT_NAMES.get(l, l), b[2], _n(b[3]),
+                                     _n(b[3] / max(1, b[2])), _bytes(b[4]), _n(b[4] / max(1, b[3]), 0),
+                                     _n(100 * b[4] / b[5], 3) if b[5] else "", _bytes(per_day), _bytes(per_day * 365),
+                                     _n(sum(r_[6] for r_ in rr) / max(1, b[2]), 2)])
+            table(["Variant", "A file holds", "A file spans", "Layout", "Days", "Files", "Files a day", "Metadata", "Bytes per file",
+                   "Metadata % of data", "Growth a day", "A year at this rate [arithmetic]", "Commit s per day of data"], out_rows)
+
+        # ---- compute per query
+        rows = q(f"""SELECT query, variant, layout, median(cpu_s), median(wall_s), median(peak_buffer_bytes), max(peak_temp_bytes),
+                            any_value(profile), any_value(n_files) FROM r WHERE {W} AND op = 'query' AND mode = 'cold' AND cpu_s IS NOT NULL
+                     AND layout <> 'hive_naive' GROUP BY query, variant, layout, step ORDER BY query, any_value(n_files), variant, layout""",
+                 ["cpu_s", "peak_buffer_bytes", "mode"])
+        if rows:
+            h2("Compute per query: CPU seconds and memory",
+               "How much processor time and memory does each kind of query cost the client under each layout and strategy?")
+            note("Cold runs, median of the repeats. CPU s = processor seconds (user + system) the query used across every "
+                 "DuckDB thread; divide by the wall time for cores kept busy. A query with a long wall time and few CPU "
+                 "seconds was waiting on storage, not computing. Buffer = DuckDB's peak buffer memory for the query; "
+                 "spill = the most it wrote to its temp directory.")
+            lays = [l for l in ("hive", "index", "ducklake", "iceberg") if any(r_[2] == l for r_ in rows)]
+            piv = {}
+            for r_ in rows:
+                piv.setdefault((r_[0], r_[8], r_[1], r_[7]), {})[r_[2]] = r_
+            multi_prof = len({k[3] for k in piv}) > 1
+            table(["Query", "Variant"] + (["Profile"] if multi_prof else []) + [f"{LAYOUT_NAMES[l]} CPU s" for l in lays]
+                  + [f"{LAYOUT_NAMES[l]} cores busy" for l in lays] + ["Peak buffer (worst layout)", "Spill (worst layout)"],
+                  [[k[0], k[2]] + ([k[3]] if multi_prof else []) + [_n(v[l][3], 3) if l in v else "" for l in lays]
+                   + [_n(v[l][3] / v[l][4], 2) if l in v and v[l][4] else "" for l in lays]
+                   + [_bytes(max(x[5] or 0 for x in v.values())), _bytes(max(x[6] or 0 for x in v.values()))]
+                   for k, v in sorted(piv.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0, kv[0][2], kv[0][3]))])
+
+        # ---- scaling with workers
+        rows = q(f"""SELECT variant, layout, threads_budget, workers, threads_per_worker, queries_per_s, p50_ms, p99_ms, cpu_s_per_query,
+                            cores_used, cores_used_peak, rss_peak_bytes, host_cpu_avg_pct, net_in_bytes / duration_s / 1048576.0,
+                            pg_cpu_s / nullif(queries_done, 0), agree, profile, host_cpus
+                     FROM r WHERE {W} AND op = 'workers_level' ORDER BY variant, profile, threads_budget, layout, workers""", ["queries_per_s"])
+        if rows:
+            h2("Scaling with query workers",
+               "When several query clients run at once on this machine, how do throughput, latency, CPU and memory respond?")
+            note("Each worker is its own process with its own DuckDB, running the query set cold in a loop; all workers "
+                 "start together. The DuckDB thread budget is shared out between the workers of a level, so a level with "
+                 "more workers has the same threads in more processes. Memory is the peak resident memory of all workers "
+                 "together. Catalog CPU is what Postgres processes on this machine spent per query (blank or zero when "
+                 "the catalog is a file or on another machine).")
+            for v, prof, budget in sorted({(r_[0], r_[16], r_[2]) for r_ in rows}):
+                rr = [r_ for r_ in rows if (r_[0], r_[16], r_[2]) == (v, prof, budget)]
+                h3(f"{v}, profile {prof}, {budget} DuckDB threads in total")
+                if len({r_[3] for r_ in rr}) > 1:
+                    charts([line_chart("Queries per second against workers", {l: [(r_[3], r_[5]) for r_ in rr if r_[1] == l] for l in LAYOUT_NAMES},
+                                       "query workers", "queries/s"),
+                            line_chart("Cores kept busy against workers", {l: [(r_[3], r_[9]) for r_ in rr if r_[1] == l] for l in LAYOUT_NAMES},
+                                       "query workers", "cores"),
+                            line_chart("Peak memory of all workers against workers", {l: [(r_[3], r_[11] / 2**30) for r_ in rr if r_[1] == l] for l in LAYOUT_NAMES},
+                                       "query workers", "GiB")])
+                table(["Layout", "Workers", "Threads each", "Queries/s", "p50 ms", "p99 ms", "CPU s per query", "Cores busy", "Cores busy (peak)",
+                       "Peak memory", "Host CPU %", "Network in MiB/s", "Catalog CPU s per query", "Same answers"],
+                      [[LAYOUT_NAMES.get(r_[1], r_[1]), r_[3], r_[4], _n(r_[5], 2), _n(r_[6]), _n(r_[7]), _n(r_[8], 3), _n(r_[9], 2), _n(r_[10], 2),
+                        _bytes(r_[11]), _n(r_[12], 0), _n(r_[13], 2), _n(r_[14], 4), "yes" if r_[15] else "NO"] for r_ in rr])
+            wq = q(f"""SELECT variant, query, layout, workers, p50_ms, query_cpu_s, peak_buffer_bytes FROM r
+                       WHERE {W} AND op = 'workers_query' ORDER BY variant, query, layout, workers""", ["query_cpu_s"])
+            if wq:
+                h3("Per query: median latency and CPU seconds at each level")
+                levels = sorted({r_[3] for r_ in wq})
+                piv = {}
+                for r_ in wq:
+                    piv.setdefault((r_[0], r_[1], r_[2]), {})[r_[3]] = r_
+                table(["Variant", "Query", "Layout"] + [f"p50 ms, {w} workers" for w in levels] + [f"CPU s, {w} workers" for w in levels]
+                      + ["Peak buffer"],
+                      [[k[0], k[1], LAYOUT_NAMES.get(k[2], k[2])] + [_n(v[w][4]) if w in v else "" for w in levels]
+                       + [_n(v[w][5], 3) if w in v else "" for w in levels] + [_bytes(max(x[6] or 0 for x in v.values()))]
+                       for k, v in sorted(piv.items(), key=lambda kv: (kv[0][0], kv[0][1], ORDER.index(kv[0][2]) if kv[0][2] in ORDER else 99))])
+
+        # ---- what each step cost this machine
+        rows = q(f"""SELECT step, scenario, profile, duration_s, cpu_s, cores_used, cores_used_peak, host_cpu_avg_pct, host_cpu_peak_pct,
+                            rss_peak_bytes, host_mem_peak_bytes, net_in_bytes, net_out_bytes, disk_read_bytes, disk_write_bytes,
+                            pg_cpu_s, pg_rss_peak_bytes, work_dir_peak_bytes, host_cpus FROM r
+                     WHERE {W} AND op = 'step_resources' ORDER BY ts""", ["host_cpu_avg_pct", "rss_peak_bytes"])
+        if rows:
+            h2("Resource use on this client, step by step",
+               "What did each step cost the machine that ran it: processor, memory, network, disk, and the catalog server?")
+            hi = states[rid]["host"]
+            note(f"Sampled every second on {hi['host']} ({hi['cpus']} cores, {hi['ram_gb']} GiB). 'Tool' is this harness "
+                 f"and every process it started; 'host' is the whole machine, so other tenants show up there. Cores busy "
+                 f"= CPU seconds divided by duration. Postgres columns cover Postgres processes on this machine only. "
+                 f"The full time series is in records.parquet as op = 'resource_sample'.")
+            table(["Step", "Profile", "Duration s", "Tool CPU s", "Cores busy", "Cores busy (peak)", "Host CPU % avg", "Host CPU % peak",
+                   "Tool memory peak", "Host memory peak", "Network in", "Network out", "Disk read", "Disk written",
+                   "Postgres CPU s", "Postgres memory peak", "Work dir peak"],
+                  [[r_[0], r_[2], _n(r_[3]), _n(r_[4]), _n(r_[5], 2), _n(r_[6], 2), _n(r_[7], 0), _n(r_[8], 0), _bytes(r_[9]), _bytes(r_[10]),
+                    _bytes(r_[11]), _bytes(r_[12]), _bytes(r_[13]), _bytes(r_[14]), _n(r_[15]), _bytes(r_[16]), _bytes(r_[17])] for r_ in rows])
 
     # ---- clients side by side
     if len(run_ids) > 1:

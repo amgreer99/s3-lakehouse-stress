@@ -29,12 +29,28 @@ Read this before drawing conclusions.
 10. **Session tokens are read once.** Temporary credentials that expire mid-run will fail the remaining steps.
 11. **`q7_count_all` on the index layout** opens every file footer, although the index already holds row counts. It
     shows the cost of a generic reader, not the best an index-aware client could do.
-12. **Server-side resources are not measured.** The harness records this client's CPU and the size of the catalog,
-    not the CPU, memory or I/O of the Postgres server or of the storage hardware. A trade that includes "what the
-    servers cost to run" needs monitoring on those machines during the runs (for example `pg_stat_statements` and
-    host metrics on the catalog server, and the storage system's own telemetry), lined up with run timestamps.
+12. **Resources are measured on the client machine only.** Every step records this machine's CPU, memory, network
+    and disk, and the CPU and memory of Postgres processes if the catalog server runs on the same machine. A
+    Postgres on another server and the storage hardware itself are not seen: that needs monitoring on those
+    machines (for example `pg_stat_statements`, host metrics, the storage system's own telemetry), lined up with
+    run timestamps. Host-wide counters include anything else running on the machine. Peaks shorter than the
+    one-second sampling period can be missed; totals (CPU seconds, bytes) are exact. A query's `cpu_s` comes from
+    the operating system's process clock, which ticks in 10 ms steps, so it is coarse for queries under ~50 ms.
 13. **Compaction policies are single-tier.** `maint.ingest` compacts each window once into one file per packet. It
     does not model tiers (hour into day into month), and DuckLake's merge is left at its default target file size.
 14. **Row group size and in-file sort order are fixed** (122,880 rows; channel then time). They are not variants.
 15. **The per-channel variant is not a replica of the existing TSDB.** It has the same one-file-per-channel shape,
     but typed columns and no rollup pyramid, so it isolates the partitioning choice.
+16. **`layout.workers` runs every worker on one machine.** It shows how one query host behaves under concurrent
+    clients. It does not imitate many separate hosts, and with a DuckDB-file DuckLake catalog every worker reads
+    its own read-only attachment of the same local file.
+17. **Catalog growth is measured over the days that exist** (30 for the strategies) and extended to a year by
+    arithmetic. It assumes one commit a day and no snapshot expiry; Iceberg metadata in particular grows with the
+    number of commits as well as files, so a writer that commits every minute will grow faster than shown.
+18. **A partitioned DuckLake table cannot take this dataset's files through `ducklake_add_data_files`** (the key
+    layout uses `pkt=`, not the column name), so DuckLake's merge mixes packets in its output files in
+    `maint.compact` and the `ducklake:compact` policy. `ducklake:inline_part` shows the partitioned behaviour.
+19. **`hive_direct` computes directories, not file names.** It lists each directory it needs (one small LIST each),
+    because file names inside a directory are not predictable once files roll by size. A system with fully
+    predictable object names would save those LISTs too. For a query with no channel or packet filter it globs
+    whole date directories, which is the honest cost of that scheme, not a shortcut.

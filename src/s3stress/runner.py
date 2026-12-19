@@ -6,6 +6,7 @@ import traceback
 
 import psutil
 
+from .resources import Sampler
 from .results import Run, collect, host_info, now
 from .scenarios import load_all
 
@@ -65,8 +66,11 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
         run.set_step(sid, status="running", started=now(), scenario=scen, profile=prof.name)
         run.log(f"step {sid}: {reg[scen].scenario_doc} [profile {prof.name}]")
         t0 = time.time()
+        interval = float(step.get("sample_interval_s", cfg.limits.get("sample_interval_s", 1.0)))
+        sampler = Sampler(interval, on_sample=lambda s: run.record(op="resource_sample", **s), work_dir=cfg.work_dir)
         try:
-            reg[scen](run, {**step, "_profile": prof})
+            with sampler:
+                reg[scen](run, {**step, "_profile": prof})
             run.set_step(sid, status="done", finished=now(), seconds=round(time.time() - t0, 1))
             run.log(f"step {sid}: done in {time.time() - t0:.0f} s")
         except KeyboardInterrupt:
@@ -79,6 +83,10 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
             if step.get("required") or plan.get("stop_on_failure"):
                 break
         finally:
+            try:                  # what the step cost this machine, whether it finished or not
+                run.record(op="step_resources", status=run.step_status(sid), **sampler.summary())
+            except Exception as e:
+                run.log(f"step {sid}: could not summarise resource use: {e}")
             if all_affinity is not None:
                 psutil.Process().cpu_affinity(all_affinity)
     collect(run.dir)

@@ -26,3 +26,13 @@ packets = 20
 compact_every = 10
 probe_every = 30
 policies = ["hive:compact", "index:compact", "ducklake:compact", "ducklake:inline"]
+
+[[step]]
+id = "ingest.1min.partitioned"
+scenario = "maint.ingest"     # inlining with the table partitioned by packet: the flush writes one file per packet
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 60
+probe_every = 30
+policies = ["ducklake:inline", "ducklake:inline_part"]

@@ -1,0 +1,64 @@
+# Sizing: what the query host and the catalog need as load and history grow. Run after 02-layouts-build.
+#
+#   growth    builds each layout's metadata one day at a time over a strategy's files and records its size after
+#             every day. Private scratch metadata only; the built layouts are not touched. DuckLake and Iceberg
+#             read every file's footer again, so ch_day (150,690 files) takes as long as it did in 02.
+#   workers   1, 2, 4, 8 and 16 query workers at once, each its own process. READ ONLY, so it can also run from
+#             a laptop. Run it under both profiles: `full` is this VM, `ops` is the smaller operational host.
+#
+# Every step of every plan also records what it cost this machine (CPU, memory, network, disk, Postgres), so the
+# "Resource use" section of the report covers 01 to 05 as well. Nothing here needs a quiet window beyond what
+# 03-layouts-query needs: the heaviest level is 16 concurrent query clients.
+name = "scaling"
+
+[[step]]
+id = "growth.strategies"
+scenario = "layout.growth"    # the same 30 days under each partitioning strategy
+variants = ["all_day", "pg10_day", "pkt_day", "ch_day", "pkt_week", "pkt_month", "ch_month"]
+
+[[step]]
+id = "growth.smallfiles"
+scenario = "layout.growth"    # the same 3 days cut ever finer (1min_pkt left out: 743,040 footers)
+variants = ["day_pkt", "hour_pkt", "10min_pkt"]
+
+[[step]]
+id = "growth.full_history"
+scenario = "layout.growth"    # the settled layout over the whole dataset, a week at a time
+variants = ["base"]
+step_days = 7
+
+[[step]]
+id = "workers.full"
+scenario = "layout.workers"
+profile = "full"
+variants = ["pkt_day", "ch_day", "10min_pkt"]
+workers = [1, 2, 4, 8, 16]
+rounds = 3
+
+[[step]]
+id = "workers.ops"
+scenario = "layout.workers"   # the same on the ops-sized profile: is half the machine enough?
+profile = "ops"
+variants = ["pkt_day", "ch_day", "10min_pkt"]
+workers = [1, 2, 4, 8, 16]
+rounds = 3
+
+[[step]]
+id = "workers.scan"
+scenario = "layout.workers"   # heavy queries only: a full-day scan from several clients at once
+profile = "full"
+variants = ["pkt_day"]
+workers = [1, 2, 4, 8]
+rounds = 2
+queries = ["q5_day_scan", "q4_asof"]
+
+[[step]]
+id = "workers.threads"
+scenario = "layout.workers"   # one client, more DuckDB threads: how far does a single query scale with cores?
+profile = "full"
+variants = ["pkt_day"]
+layouts = ["ducklake", "hive"]
+workers = [1]
+threads = [1, 2, 4, 8, 16]
+rounds = 2
+queries = ["q5_day_scan", "q3_rollup", "q1_point_1h"]

@@ -75,6 +75,23 @@ flush_minutes = 5
 packets = 2
 compact_every = 4
 probe_every = 4
+[[step]]
+id = "ingest.part"
+scenario = "maint.ingest"
+hours = 1
+flush_minutes = 5
+packets = 2
+compact_every = 4
+probe_every = 4
+policies = ["ducklake:inline_part"]
+[[step]]
+scenario = "layout.growth"
+variants = ["base", "ch_12h"]
+[[step]]
+scenario = "layout.workers"
+variants = ["base"]
+workers = [1, 2]
+rounds = 1
 """
 
 
@@ -101,7 +118,7 @@ def test_generate_then_run(cfg, tmp_path):
     agree = [r for r in recs if r["op"] == "agreement"]
     assert agree and all(r["agree"] for r in agree)            # every layout returns the same answers
     layouts = {r["layout"] for r in recs if r["op"] == "query" and r.get("mode") == "cold"}
-    assert layouts == {"hive", "index", "ducklake", "iceberg", "hive_naive"}
+    assert layouts == {"hive", "index", "ducklake", "iceberg", "hive_naive", "hive_direct"}
     total = [r for r in recs if r["op"] == "query" and r["query"] == "q7_count_all" and r["variant"] == "base"]
     assert {r["result_rows"] for r in total} == {1}
 
@@ -117,7 +134,23 @@ def test_generate_then_run(cfg, tmp_path):
     assert probes and all(r.get("correct", True) for r in probes)                     # no policy loses or doubles rows
     ing = {f'{r["layout"]}:{r["policy"]}': r for r in recs if r["op"] == "ingest_summary"}
     assert set(ing) == {"hive:none", "hive:compact", "index:compact", "ducklake:none", "ducklake:compact",
-                        "ducklake:inline", "iceberg:none", "iceberg:compact"}
+                        "ducklake:inline", "ducklake:inline_part", "iceberg:none", "iceberg:compact"}
+
+    # resource tracking: one summary per step, a time series, and per-query compute
+    steps = {r["step"] for r in recs if r["op"] == "step_resources"}
+    assert steps == set(run.state["steps"])
+    assert all(r["cpu_s"] >= 0 and r["rss_peak_bytes"] > 0 for r in recs if r["op"] == "step_resources")
+    assert [r for r in recs if r["op"] == "resource_sample"]
+    cold = [r for r in recs if r["op"] == "query" and r.get("mode") == "cold"]
+    assert all("cpu_s" in r and r["rss_bytes"] > 0 for r in cold)
+    assert any(r.get("peak_buffer_bytes") for r in cold)       # DuckDB writes no profile for some metadata-only queries
+    lv = [r for r in recs if r["op"] == "workers_level"]
+    assert {(r["layout"], r["workers"]) for r in lv} == {(l, w) for l in ("hive", "index", "ducklake", "iceberg") for w in (1, 2)}
+    assert all(r["agree"] and r["queries_done"] == 5 * r["workers"] and r["queries_per_s"] > 0 for r in lv)
+    gr = [r for r in recs if r["op"] == "catalog_growth"]
+    assert {r["layout"] for r in gr} == {"hive", "index", "ducklake", "iceberg"}
+    base = sorted((r["days"], r["metadata_bytes"], r["n_files"]) for r in gr if r["variant"] == "base" and r["layout"] == "iceberg")
+    assert len(base) == 2 and base[1][1] > base[0][1] and base[1][2] > base[0][2]       # more days, more metadata
     assert ing["hive:compact"]["final_data_files"] < ing["hive:none"]["final_data_files"]
     assert ing["hive:compact"]["write_amplification"] > 1.0 and ing["hive:none"]["write_amplification"] == 1.0
 

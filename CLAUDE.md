@@ -32,7 +32,7 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
    failure wants `ca_bundle`, never `verify_tls = false` unless the person says so.
 4. `s3stress run plans/smoke.toml`, `s3stress report <id>`, and read the report yourself before going on.
 5. `s3stress generate` (full), then the plans in order: `01-raw` (quiet window), `02-layouts-build`,
-   `03-layouts-query`, `04-maintenance`, `05-ingest`. Use `tmux`; resume with `--run-id`.
+   `03-layouts-query`, `04-maintenance`, `05-ingest`, `06-scaling`. Use `tmux`; resume with `--run-id`.
 6. `s3stress report` each run, `s3stress publish` each run, and hand the person the report files with a short
    summary.
 7. Ask before `s3stress cleanup --lake` or `--all`: a laptop comparison may still need the lake area.
@@ -55,7 +55,7 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 
 - Layout: `src/s3stress/` has `config.py`, `s3.py` (guarded access), `load.py` (load generator), `generate.py` and
   `dataset.py` (step 1), `lake.py` (staging, variants, layout builders, readers), `queries.py`, `duck.py` (DuckDB
-  connection and request counting), `scenarios/` (`raw.py`, `layouts.py`, `maintenance.py`, `ingest.py`), `runner.py`,
+  connection and request counting), `resources.py` (CPU, memory, disk and network sampling), `scenarios/` (`raw.py`, `layouts.py`, `maintenance.py`, `ingest.py`, `scaling.py`), `runner.py`,
   `results.py`, `report.py`, `preflight.py`, `cli.py`.
 - A new scenario is a function decorated with `@scenario(name, question)` that calls `run.record(...)`. Add it to
   [docs/scenarios.md](docs/scenarios.md) and [docs/results.md](docs/results.md), and to the end-to-end test.

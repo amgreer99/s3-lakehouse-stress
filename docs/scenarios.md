@@ -34,6 +34,7 @@ difference between them is metadata and planning cost only.
 |---|---|---|
 | `hive` | Lists the bucket prefix, prunes by `date=`/`pkt=` in the path | The partitioning scheme, to add path predicates |
 | `hive_naive` | Same, without path predicates (opt in with `hive_naive = true`) | Nothing, and it pays for that |
+| `hive_direct` | No catalog and no walk of the tree: the client computes the directories from the key scheme (dates x channel, packet or group) and lists only those. On by default; `hive_direct = false` turns it off. Skips queries with no time range | The key scheme, the dates that exist, and which packet or group a channel belongs to |
 | `index` | Reads one small Parquet file listing every data file with min/max statistics; no LIST | Where the index is |
 | `ducklake` | Asks a SQL catalog (a DuckDB file here) for files and statistics | The catalog location |
 | `iceberg` | Reads a pointer, then metadata files in the bucket (manifest list, manifests) | The pointer location |
@@ -67,7 +68,7 @@ The shipped plans build these (files per day at 5,023 channels in 172 packets):
 | `layout.stage` | Server-side copies N days from the source bucket into `lake/base`. Records copy rate | `days` |
 | `layout.variant` | Re-cuts N staged days under a strategy. Its duration is the **cost of repartitioning** to it | `variant`, `days`, `group` packet, `period_days` 1, `chunk_minutes` 1440 |
 | `layout.build` | Builds each layout's metadata over the variants. Records build time and metadata size | `variants`, `layouts` |
-| `layout.query` | Runs the query set on each layout and variant. **Read only** | `variants`, `layouts`, `queries`, `repeats` 3, `warm` true, `hive_naive` false |
+| `layout.query` | Runs the query set on each layout and variant. **Read only** | `variants`, `layouts`, `queries`, `repeats` 3, `warm` true, `hive_naive` false, `hive_direct` true |
 
 The queries:
 
@@ -158,3 +159,42 @@ Reading it:
 
 This scenario turns DuckLake inlining on deliberately. The lakehouse project's own rules forbid inlining for
 telemetry; this study exists to measure whether that rule costs anything.
+
+A further policy outside the default set, `ducklake:inline_part`, is `inline` with the table partitioned by packet,
+so the flush writes one file per packet. Use it to see whether mixed-packet files are what slows queries after a
+DuckLake merge or flush.
+
+## Sizing: resources, workers and catalog growth
+
+**Every step of every plan** is sampled once a second while it runs. The runner writes a `step_resources` row
+(CPU seconds and cores kept busy by the harness and its child processes, peak memory, host-wide CPU, network and
+disk bytes, Postgres CPU and memory when Postgres is on the same machine) and the `resource_sample` time series.
+**Every query** also records its own CPU seconds, cores busy, DuckDB peak buffer memory and spill size. Wall time
+far above CPU time means the query waited on storage; the two close together means it was limited by cores.
+
+### `layout.workers` (read only)
+
+N query workers at once, each a separate process with its own DuckDB connection, all started together, each
+running the query set cold `rounds` times.
+
+| Parameter | Meaning |
+|---|---|
+| `variants`, `layouts` | what to query |
+| `workers` | list of levels, default `[1, 2, 4, 8]` |
+| `threads` | list of total DuckDB thread budgets, default the profile's threads. Each level shares the budget between its workers, so `workers = [1]` with `threads = [1, 2, 4, 8]` shows how one query scales with cores |
+| `rounds` | times each worker runs the query set (default 3) |
+| `queries` | query ids (default: the five selective ones; add `q5_day_scan` for scans) |
+
+Per level it records queries per second, latency percentiles, CPU seconds per query, cores kept busy, the peak
+memory of all workers together, network rate, and Postgres CPU per query. Every worker's answers must match
+(`agree`). Reading it: throughput that stops rising while cores are idle is the storage or the catalog; throughput
+that stops rising with cores full is the host.
+
+### `layout.growth`
+
+Builds each layout's metadata over a variant's files one day at a time (`step_days`, default 1; one commit per
+step) and records the metadata size after every step: the index file, the DuckLake catalog (file size, or the
+Postgres schema's tables and indexes, with row counts of its file and statistics tables), and every Iceberg
+metadata object. It writes only private metadata under `lake/tmp-<run id>-growth-...`, deleted afterwards; data
+files and the built layouts are untouched. The report charts size against days per strategy and extends the
+measured daily growth to a year, labelled [arithmetic].

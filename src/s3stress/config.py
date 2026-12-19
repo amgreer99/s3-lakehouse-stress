@@ -72,6 +72,7 @@ class Config:
 DEFAULT_LIMITS = dict(
     stop_error_rate=0.02,        # a load step whose error rate passes this ends the sweep it belongs to
     max_concurrency=256,         # hard cap on parallel S3 requests from this client
+    sample_interval_s=1.0,       # resource sampling period during every step
     plateau_gain=0.05,           # ramp stops after two steps that each add less than this fraction of throughput
 )
 

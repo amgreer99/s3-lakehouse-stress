@@ -53,4 +53,5 @@ cpus = 8
 [limits]
 stop_error_rate = 0.02          # a load sweep stops once a step's error rate passes this
 max_concurrency = 256           # hard cap on parallel requests from this client
+sample_interval_s = 1.0         # how often CPU, memory, disk and network are sampled during every step
 plateau_gain = 0.05

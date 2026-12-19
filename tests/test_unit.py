@@ -72,3 +72,17 @@ def test_unknown_group_is_rejected():
     with pytest.raises(KeyError):
         lake.group_key("subsystem")
     assert lake.group_key("packets:10") == "pg" and lake.group_key("all") is None
+
+
+def test_sampler_counts_cpu_and_memory():
+    import time
+    from s3stress.resources import Sampler, parse_bytes
+    seen = []
+    with Sampler(0.05, on_sample=seen.append, track_pg=False) as s:
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 0.4:
+            sum(i * i for i in range(10_000))
+    r = s.summary()
+    assert seen and r["resource_samples"] == len(seen)
+    assert 0.2 < r["cpu_s"] < 2.0 and r["rss_peak_bytes"] > 0 and r["duration_s"] >= 0.4
+    assert parse_bytes("32GB") == 32 * 2**30 and parse_bytes("512MB") == 512 * 2**20 and parse_bytes("") == 0

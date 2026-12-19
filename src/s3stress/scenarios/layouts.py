@@ -4,6 +4,9 @@
   layout.variant   Re-cut staged days into smaller files (the small-file problem on purpose) or one big file a day.
   layout.build     Build layout metadata (index, DuckLake catalog, Iceberg metadata) over a variant.
   layout.query     Run the query set against each layout: wall time, planning time, S3 requests, bytes read.
+                   Hive is read three ways: with path predicates over a glob of the tree ("hive"), with no path
+                   predicates ("hive_naive", opt in), and with computed paths ("hive_direct": the client builds
+                   the directory names from the key scheme and never walks the tree).
 
 layout.query only reads. It can run from any client (the VM, a laptop) against what another client built.
 """
@@ -51,9 +54,11 @@ def query(run, p):
         n_files = sum(len(d["files"]) for d in days)
         qs = queries.build(sc, lake.vroot(sc, v), days, p.get("queries"), int(p.get("rollup_days", 30)))
         seen = {}
-        modes = [(l, False) for l in layouts] + ([("hive", True)] if p.get("hive_naive") and "hive" in layouts else [])
-        for layout, naive in modes:
-            name = "hive_naive" if naive else layout
+        modes = [(l, "") for l in layouts] + ([("hive", "naive")] if p.get("hive_naive") and "hive" in layouts else []) \
+            + ([("hive", "direct")] if p.get("hive_direct", True) and "hive" in layouts else [])
+        for layout, how in modes:
+            naive, direct = how == "naive", how == "direct"
+            name = f"hive_{how}" if how else layout
             n_days = queries.span_days(days)
             common = dict(variant=v, layout=name, n_files=n_files, chunk_minutes=meta["chunk_minutes"], days=n_days,
                           group=meta["group"], period_days=meta["period_days"])
@@ -65,11 +70,13 @@ def query(run, p):
                     for q in qs:
                         if naive and q.id in p.get("naive_skip", ["q7_count_all", "q5_day_scan", "q3_rollup"]):
                             continue
+                        if direct and q.t0_ms is None:               # nothing to compute a path from
+                            continue
                         reps = repeats if mode == "cold" else 2      # warm: run twice, keep the second
                         for i in range(reps):
                             t0 = time.perf_counter()
                             try:
-                                rows, m = r.run(q, naive=naive)
+                                rows, m = r.run(q, naive=naive, direct=direct)
                             except Exception as e:
                                 run.record(op="query", mode=mode, query=q.id, repeat=i, **common,
                                            error=f"{type(e).__name__}: {str(e)[:300]}", wall_s=time.perf_counter() - t0)

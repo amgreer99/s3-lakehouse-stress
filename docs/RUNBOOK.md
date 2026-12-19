@@ -90,16 +90,22 @@ s3stress run plans/02-layouts-build.toml   # many hours; dominated by ch_day (15
 s3stress run plans/03-layouts-query.toml   # read only
 s3stress run plans/04-maintenance.toml     # private copies, cleaned up afterwards
 s3stress run plans/05-ingest.toml          # compaction against inlining; set [catalog] ducklake_postgres first
-s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id> ; s3stress report <ingest id>
+s3stress run plans/06-scaling.toml         # catalog growth per strategy; 1 to 16 query workers (read only after growth)
+s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id> ; s3stress report <ingest id> ; s3stress report <scaling id>
 ```
 
 A shorter first pass that still shows every curve: in `02-layouts-build.toml` set `layout.stage` days to 30 and
 delete the `f.1min` and `s.ch_day` steps (and `1min_pkt` and `ch_day` from the variant lists in 02, 03 and 04).
 
 The Postgres catalog: a database on any server the VM can reach is enough (`createdb lakecat`). Each variant's
-catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. To watch
-what the catalog server costs, record its CPU, memory and `pg_stat_statements` during `05-ingest.toml`; the harness
-does not collect those.
+catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. If
+Postgres runs on the VM itself, the harness records its CPU seconds and memory with every step (it finds the
+processes by name) and the report shows them. If it runs on another server, the harness sees only the catalog's
+size; record that server's CPU, memory and `pg_stat_statements` yourself during `05-ingest.toml` and `06-scaling.toml`.
+For sizing the catalog server, running Postgres on the VM is the simpler choice.
+
+Resource use: every step is sampled once a second (`[limits] sample_interval_s`). Keep other work off the VM
+during a run, because host-wide CPU, network and disk counters include everything on the machine.
 
 While it runs: `s3stress status <run id>` shows each step; `results/<run id>/run.log` is the live log.
 

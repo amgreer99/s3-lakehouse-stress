@@ -279,6 +279,21 @@ def iceberg_catalog(cfg, sc, variant):
     return SqlCatalog("s3stress", **props)
 
 
+def iceberg_new_table(cat, sc, meta, sample_key):
+    """Create lake.telemetry in an Iceberg catalog with the partition spec that fits the variant's cut."""
+    from pyiceberg.transforms import DayTransform, IdentityTransform
+    schema = pq.read_schema(io.BytesIO(sc.get(sample_key)))
+    tbl = cat.create_table("lake.telemetry", schema=schema)
+    # Partition fields are only valid where every file holds a single value of them. Other strategies get an
+    # unpartitioned table and prune from the per-file column bounds Iceberg keeps in its manifests.
+    if meta["period_days"] == 1:
+        with tbl.update_spec() as u:
+            u.add_field("scet", DayTransform(), "day")
+            if meta["group"] == "packet":
+                u.add_field("packet", IdentityTransform(), "pkt")
+    return tbl
+
+
 def ducklake_path(cfg, variant):
     os.makedirs(os.path.join(cfg.work_dir, "catalogs"), exist_ok=True)
     return os.path.join(cfg.work_dir, "catalogs", f"{variant}.ducklake")
@@ -402,7 +417,6 @@ def build_layout(run, variant, layout, batch=2000):
             sc.cl.upload_file(ducklake_path(cfg, variant), sc.bucket, sc.check(f"{root}/_ducklake.db"))
     elif layout == "iceberg":
         from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchTableError
-        from pyiceberg.transforms import DayTransform, IdentityTransform
         dbfile = os.path.join(cfg.work_dir, "catalogs", variant + "-iceberg.db")
         if os.path.exists(dbfile):
             os.remove(dbfile)
@@ -416,15 +430,7 @@ def build_layout(run, variant, layout, batch=2000):
             cat.drop_table("lake.telemetry")
         except NoSuchTableError:
             pass
-        schema = pq.read_schema(io.BytesIO(sc.get(files[0]["key"])))
-        tbl = cat.create_table("lake.telemetry", schema=schema)
-        # Partition fields are only valid where every file holds a single value of them. Other strategies get an
-        # unpartitioned table and prune from the per-file column bounds Iceberg keeps in its manifests.
-        if meta["period_days"] == 1:
-            with tbl.update_spec() as u:
-                u.add_field("scet", DayTransform(), "day")
-                if meta["group"] == "packet":
-                    u.add_field("packet", IdentityTransform(), "pkt")
+        tbl = iceberg_new_table(cat, sc, meta, files[0]["key"])
         for i in range(0, len(urls), batch):          # one snapshot per batch of files
             tbl.add_files(urls[i:i + batch], check_duplicate_files=False)
         sc.put(f"{root}/_iceberg/latest.json", json.dumps(dict(metadata_location=tbl.metadata_location)))
@@ -468,6 +474,7 @@ class Reader:
         self.root = vroot(self.sc, variant)
         self.con = None
         self.src = None
+        self._dates = None
 
     def open(self):
         """Connect and do whatever a fresh client must do before its first query. Returns seconds and requests."""
@@ -500,9 +507,46 @@ class Reader:
         """What a client of a catalog-less layout must add itself to prune by path."""
         return hive_predicate(self.meta, q)
 
-    def run(self, q, naive=False):
+    def direct_source(self, q):
+        """Computed paths: the directories a query needs, worked out from the key scheme with no catalog and no
+        walk of the tree. The client knows the scheme, the dates that exist and which packet or group a channel is
+        in (the dictionary). File names inside a directory are not assumed, so each directory costs one small LIST.
+        Returns None when the query gives nothing to compute from (no time range)."""
+        if q.t0_ms is None:
+            return None
+        if self._dates is None:
+            self._dates = sorted(d["date"] for d in variant_days(self.sc, self.variant))
+        back = (self.meta["period_days"] - 1) * 86_400
+        d0 = time.strftime("%Y-%m-%d", time.gmtime(q.t0_ms / 1000 - back))
+        d1 = time.strftime("%Y-%m-%d", time.gmtime((q.t1_ms - 1) / 1000))
+        dates = [d for d in self._dates if d0 <= d <= d1]
+        key = self.meta["group_key"]
+        ids = None
+        if key == "pkt" and q.packets:
+            ids = sorted(q.packets)
+        elif key == "ch" and q.channels:
+            ids = sorted(q.channels)
+        elif key == "pg" and q.packets:
+            ids = sorted({self.meta["groups"][str(p)] for p in q.packets})
+        base = f"s3://{self.sc.bucket}/{self.root}/telemetry"
+        if not dates:
+            return None
+        if key is None:
+            globs = [f"{base}/date={d}/*.parquet" for d in dates]
+        elif ids is None:
+            globs = [f"{base}/date={d}/*/*.parquet" for d in dates]
+        else:
+            globs = [f"{base}/date={d}/{key}={i}/*.parquet" for d in dates for i in ids]
+        return "read_parquet([" + ", ".join(f"'{g}'" for g in globs) + "], hive_partitioning = true)"
+
+    def run(self, q, naive=False, direct=False):
         """Run query q. Returns (rows, measurements)."""
         where = list(q.where)
+        if direct:
+            src = self.direct_source(q)
+            if src is None:
+                raise ValueError(f"{q.id} has no time range to compute paths from")
+            return duck.timed(self.con, q.sql(src, where))
         if self.layout == "index":
             cond = ["true"]
             if q.t0_ms is not None:
@@ -517,6 +561,9 @@ class Reader:
             src = "read_parquet([" + ", ".join(f"'{p}'" for p in paths) + "])"
             rows, m2 = duck.timed(self.con, q.sql(src, where))
             m = {k: (m1.get(k, 0) or 0) + (m2.get(k, 0) or 0) for k in set(m1) | set(m2)}
+            for k in ("peak_buffer_bytes", "peak_temp_bytes", "rss_bytes"):      # peaks do not add up
+                m[k] = max(m1.get(k, 0) or 0, m2.get(k, 0) or 0)
+            m["cores_used"] = m["cpu_s"] / m["wall_s"] if m["wall_s"] > 0 else 0.0
             m["files_selected"] = len(paths)
             m["index_s"] = m1["wall_s"]
             return rows, m

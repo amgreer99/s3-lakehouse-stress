@@ -121,3 +121,23 @@ flush_minutes = 2
 packets = 3
 compact_every = 10
 probe_every = 5
+
+[[step]]
+scenario = "layout.growth"
+variants = ["base", "ch_day", "pg4_2d"]
+
+[[step]]
+scenario = "layout.workers"
+variants = ["base"]
+workers = [1, 2]
+rounds = 1
+
+[[step]]
+id = "ingest.part"
+scenario = "maint.ingest"
+hours = 1
+flush_minutes = 2
+packets = 3
+compact_every = 10
+probe_every = 5
+policies = ["ducklake:inline_part"]
