@@ -35,11 +35,31 @@ variant = "day"
 by_packet = false
 days = 1
 [[step]]
+id = "v.channel"
+scenario = "layout.variant"
+variant = "ch_2d"
+group = "channel"
+period_days = 2
+days = 2
+[[step]]
+id = "v.pg"
+scenario = "layout.variant"
+variant = "pg2_day"
+group = "packets:2"
+days = 1
+[[step]]
+id = "v.chday"
+scenario = "layout.variant"
+variant = "ch_12h"
+group = "channel"
+chunk_minutes = 720
+days = 1
+[[step]]
 scenario = "layout.build"
-variants = ["base", "6h_pkt", "day"]
+variants = ["base", "6h_pkt", "day", "ch_2d", "pg2_day", "ch_12h"]
 [[step]]
 scenario = "layout.query"
-variants = ["base", "6h_pkt", "day"]
+variants = ["base", "6h_pkt", "day", "ch_2d", "pg2_day", "ch_12h"]
 repeats = 1
 hive_naive = true
 [[step]]
@@ -48,6 +68,13 @@ variant = "6h_pkt"
 [[step]]
 scenario = "maint.commits"
 commits = 5
+[[step]]
+scenario = "maint.ingest"
+hours = 1
+flush_minutes = 5
+packets = 2
+compact_every = 4
+probe_every = 4
 """
 
 
@@ -83,6 +110,16 @@ def test_generate_then_run(cfg, tmp_path):
     assert all(r["reads_wrong"] == 0 for r in comp.values())   # a torn read would be a wrong count
     summ = [r for r in recs if r["op"] == "commits_summary"]
     assert len(summ) == 4 and all(r["count_rows"] == r["expected_rows"] for r in summ)
+
+    variants = {r["variant"] for r in agree}
+    assert variants == {"base", "6h_pkt", "day", "ch_2d", "pg2_day", "ch_12h"}       # every partitioning strategy agrees
+    probes = [r for r in recs if r["op"] == "ingest_probe"]
+    assert probes and all(r.get("correct", True) for r in probes)                     # no policy loses or doubles rows
+    ing = {f'{r["layout"]}:{r["policy"]}': r for r in recs if r["op"] == "ingest_summary"}
+    assert set(ing) == {"hive:none", "hive:compact", "index:compact", "ducklake:none", "ducklake:compact",
+                        "ducklake:inline", "iceberg:none", "iceberg:compact"}
+    assert ing["hive:compact"]["final_data_files"] < ing["hive:none"]["final_data_files"]
+    assert ing["hive:compact"]["write_amplification"] > 1.0 and ing["hive:none"]["write_amplification"] == 1.0
 
     # The test steps never write to the source bucket, and leave nothing outside the scratch prefix.
     assert sorted(s3mod.list_keys(s3mod.source_reader(cfg), cfg.source.bucket, "", with_size=True)) == src_before

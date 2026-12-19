@@ -53,3 +53,22 @@ def test_shipped_plans_parse_and_name_real_scenarios():
     for path in plans:
         for step in load_plan(path)["step"]:
             assert step["scenario"] in reg, (path, step["scenario"])
+
+
+def test_hive_predicate_follows_the_partitioning():
+    from s3stress import lake
+    q = queries.Query("q", "t", "count(*)", "", [7, 9], {2, 3}, 86_400_000 * 10, 86_400_000 * 10 + 3_600_000)
+    day = "1970-01-11"
+    assert lake.hive_predicate(dict(period_days=1, group_key="pkt"), q) == [f"date BETWEEN DATE '{day}' AND DATE '{day}'", "pkt IN (2, 3)"]
+    assert lake.hive_predicate(dict(period_days=1, group_key="ch"), q)[1] == "ch IN (7, 9)"
+    assert lake.hive_predicate(dict(period_days=1, group_key=None), q) == [f"date BETWEEN DATE '{day}' AND DATE '{day}'"]
+    assert lake.hive_predicate(dict(period_days=1, group_key="pg", groups={"2": 0, "3": 0}), q)[1] == "pg IN (0)"
+    # a file spanning 7 days is filed under its first day, so the window must reach back 6 days
+    assert lake.hive_predicate(dict(period_days=7, group_key=None), q) == [f"date BETWEEN DATE '1970-01-05' AND DATE '{day}'"]
+
+
+def test_unknown_group_is_rejected():
+    from s3stress import lake
+    with pytest.raises(KeyError):
+        lake.group_key("subsystem")
+    assert lake.group_key("packets:10") == "pg" and lake.group_key("all") is None

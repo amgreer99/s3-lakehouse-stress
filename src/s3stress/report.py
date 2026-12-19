@@ -15,10 +15,25 @@ from . import s3 as s3mod
 # Colour follows the layout, never its rank. Validated categorical slots, in fixed order.
 COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac",
           "put": "#257de0", "get": "#f47230", "mixed": "#00b894", "range": "#f2a600", "flat": "#257de0", "nested": "#f47230"}
-ORDER = ["hive", "index", "ducklake", "iceberg", "hive_naive", "put", "get", "mixed", "range", "flat", "nested"]
+POLICY_COLORS = {"hive:none": "#257de0", "hive:compact": "#f47230", "index:compact": "#00b894", "ducklake:none": "#f2a600",
+                 "ducklake:compact": "#ee7fac", "ducklake:inline": "#008a17", "iceberg:none": "#6a4ce2",
+                 "iceberg:compact": "#ec4647"}
+COLORS.update(POLICY_COLORS)
+ORDER = list(POLICY_COLORS) + ["hive", "index", "ducklake", "iceberg", "hive_naive", "put", "get", "mixed", "range", "flat", "nested"]
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 LAYOUT_NAMES = {"hive": "Hive (no catalog)", "index": "Hive + index file", "ducklake": "DuckLake", "iceberg": "Iceberg",
                 "hive_naive": "Hive, no path predicates"}
+
+
+GROUP_NAMES = {"packet": "one packet", "all": "every channel", "channel": "one channel"}
+
+
+def _span(period_days, chunk_minutes):
+    if period_days and period_days > 1:
+        return f"{period_days} days"
+    if chunk_minutes and chunk_minutes < 1440:
+        return f"{chunk_minutes} min"
+    return "1 day"
 
 
 def publish(cfg, run_id):
@@ -136,7 +151,7 @@ def line_chart(title, series, xlabel, ylabel, logx=False, logy=False, width=540,
              f'transform="rotate(-90 12 {mt + ph / 2})">{html.escape(ylabel)}</text>')
     names = sorted(series, key=lambda k: ORDER.index(k) if k in ORDER else 99)
     for k in names:
-        c = COLORS.get(k, "#6a4ce2")
+        c = COLORS.get(k, "#8a8a8a")
         pts = series[k]
         o.append(f'<polyline fill="none" stroke="{c}" stroke-width="2" stroke-linejoin="round" points="'
                  + " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts) + '"/>')
@@ -144,7 +159,7 @@ def line_chart(title, series, xlabel, ylabel, logx=False, logy=False, width=540,
             o.append(f'<circle cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="4" fill="{c}" stroke="#ffffff" stroke-width="2">'
                      f'<title>{html.escape(LAYOUT_NAMES.get(k, k))}: {xlabel} {_n(x)}, {ylabel} {_n(y, 2)}</title></circle>')
     o.append("</svg>")
-    legend = "".join(f'<span class="key"><i style="background:{COLORS.get(k, "#6a4ce2")}"></i>{html.escape(LAYOUT_NAMES.get(k, k))}</span>'
+    legend = "".join(f'<span class="key"><i style="background:{COLORS.get(k, "#8a8a8a")}"></i>{html.escape(LAYOUT_NAMES.get(k, k))}</span>'
                      for k in names) if len(names) > 1 else ""
     return f'<figure>{"".join(o)}<figcaption>{legend}</figcaption></figure>'
 
@@ -158,7 +173,7 @@ h3{font-size:14px;margin:18px 0 6px} p.q{color:#666;margin:0 0 10px}
 .tile{background:#fff;border:1px solid #e7e7e7;border-radius:8px;padding:12px 16px;min-width:170px}
 .tile b{display:block;font-size:22px} .tile span{color:#666;font-size:12px}
 .grid{display:flex;flex-wrap:wrap;gap:12px}
-figure{background:#fff;border:1px solid #e7e7e7;border-radius:8px;margin:0;padding:10px}
+figure{background:#fff;border:1px solid #e7e7e7;border-radius:8px;margin:0;padding:10px;max-width:562px}
 figcaption{font-size:12px;color:#666;padding:2px 0 0 58px}
 .key{margin-right:14px;white-space:nowrap}.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
 table{border-collapse:collapse;background:#fff;margin:8px 0 14px;font-size:13px}
@@ -337,15 +352,15 @@ def report(cfg, run_ids, out=None):
         # ---- layouts
         rows = q(f"""SELECT variant, layout, query, any_value(n_files), any_value(chunk_minutes), median(wall_s) * 1000,
                             median(planner_s) * 1000, median(http_requests), median(http_list), median(http_bytes_in) / 1e6,
-                            any_value(profile), any_value(days)
+                            any_value(profile), any_value(days), any_value("group"), any_value(period_days)
                      FROM r WHERE {W} AND op = 'query' AND mode = 'cold' AND error IS NULL AND phase IS NULL
                      GROUP BY variant, layout, query, step ORDER BY query, any_value(n_files), layout"""
                  if "phase" in have and "error" in have else
                  f"""SELECT variant, layout, query, any_value(n_files), any_value(chunk_minutes), median(wall_s) * 1000,
                             median(planner_s) * 1000, median(http_requests), median(http_list), median(http_bytes_in) / 1e6,
-                            any_value(profile), any_value(days)
+                            any_value(profile), any_value(days), any_value("group"), any_value(period_days)
                      FROM r WHERE {W} AND op = 'query' AND mode = 'cold'
-                     GROUP BY variant, layout, query, step ORDER BY query, any_value(n_files), layout""", ["mode", "wall_s"])
+                     GROUP BY variant, layout, query, step ORDER BY query, any_value(n_files), layout""", ["mode", "wall_s", "group", "period_days"])
         if rows:
             h2("Layouts: the same files found four ways",
                "With identical data files, what does each way of finding them cost, and how does that change as files get smaller and more numerous?")
@@ -363,23 +378,24 @@ def report(cfg, run_ids, out=None):
                     qr = [r_ for r_ in pr if r_[2] == qid]
                     h3(f"{qid}: {titles.get(qid, '')}")
                     if multi:
-                        # Only variants covering the same number of days are comparable on one curve.
+                        # The small-file sweep: one packet per file, cut ever finer, over the same days of data.
                         by_days = {}
                         for r_ in qr:
-                            by_days.setdefault(r_[11], set()).add(r_[0])
-                        d_best = max(by_days, key=lambda d: len(by_days[d]))
-                        cr = [r_ for r_ in qr if r_[11] == d_best]
-                        lays = sorted({r_[1] for r_ in cr})
-                        if len(by_days[d_best]) > 1:
-                            charts([line_chart(f"Wall time against number of files ({d_best} days of data)",
+                            if r_[12] == "packet" and (r_[13] or 1) == 1:
+                                by_days.setdefault(r_[11], set()).add(r_[0])
+                        for d_ in sorted(d for d in by_days if len(by_days[d]) > 1):
+                            cr = [r_ for r_ in qr if r_[11] == d_ and r_[0] in by_days[d_]]
+                            lays = sorted({r_[1] for r_ in cr})
+                            charts([line_chart(f"Small-file sweep: wall time against number of files ({d_} days of data)",
                                                {l: [(r_[3], r_[5]) for r_ in cr if r_[1] == l] for l in lays},
                                                "data files in the table", "ms", logx=True, logy=True),
-                                    line_chart(f"S3 requests against number of files ({d_best} days of data)",
+                                    line_chart(f"Small-file sweep: S3 requests against number of files ({d_} days of data)",
                                                {l: [(r_[3], max(r_[7] or 0, 0.5)) for r_ in cr if r_[1] == l] for l in lays},
                                                "data files in the table", "requests", logx=True, logy=True)])
-                    table(["Variant", "Days", "Files", "Layout", "Wall ms", "Planning ms", "Requests", "of which LIST", "MB read"],
-                          [[r_[0], r_[11], _n(r_[3]), LAYOUT_NAMES.get(r_[1], r_[1]), _n(r_[5]), _n(r_[6]), _n(r_[7], 0), _n(r_[8], 0), _n(r_[9], 2)]
-                           for r_ in qr])
+                    table(["Variant", "Channels per file", "File spans", "Days of data", "Files", "Layout", "Wall ms", "Planning ms",
+                           "Requests", "of which LIST", "MB read"],
+                          [[r_[0], GROUP_NAMES.get(r_[12], r_[12]), _span(r_[13], r_[4]), r_[11], _n(r_[3]), LAYOUT_NAMES.get(r_[1], r_[1]),
+                            _n(r_[5]), _n(r_[6]), _n(r_[7], 0), _n(r_[8], 0), _n(r_[9], 2)] for r_ in qr])
             op_rows = q(f"""SELECT variant, layout, median(open_s) * 1000, median(http_requests) FROM r
                             WHERE {W} AND op = 'open' AND mode = 'cold' GROUP BY 1, 2 ORDER BY 1, 2""", ["open_s"])
             if op_rows:
@@ -394,7 +410,7 @@ def report(cfg, run_ids, out=None):
             v_rows = q(f"""SELECT variant, chunk_minutes, n_files, bytes, rows, duration_s FROM r
                            WHERE {W} AND op = 'rewrite_variant' AND n_files > 0 ORDER BY n_files""", ["chunk_minutes"])
             if v_rows:
-                h3("Cost of re-cutting the data (repartitioning)")
+                h3("Cost of re-cutting the data to each strategy (repartitioning)")
                 table(["Variant", "Minutes per file", "Files written", "GB", "Bytes per row", "Seconds", "M rows/s"],
                       [[a, b, _n(c), _n(d / 1e9, 3), _n(d / e if e else 0, 2), _n(f, 1), _n(e / f / 1e6 if f else 0, 2)] for a, b, c, d, e, f in v_rows])
 
@@ -427,6 +443,55 @@ def report(cfg, run_ids, out=None):
                            FROM r WHERE {W} AND op = 'commits_summary' ORDER BY 1""", ["first_ms"])
             table(["Layout", "Commits", "First ms", "Last ms", "Total s", "Metadata bytes", "Count query ms after", "Requests"],
                   [[LAYOUT_NAMES.get(a, a), b, _n(c), _n(d), _n(e, 1), _n(f), _n(g), _n(h, 0)] for a, b, c, d, e, f, g, h in s_rows])
+
+        # ---- ingest policies
+        rows = q(f"""SELECT layout || ':' || policy, probe, flush, wall_s * 1000, http_requests FROM r
+                     WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL ORDER BY 1, 2, 3""", ["probe", "policy"])
+        if rows:
+            h2("Ingest policies: never compact, compact on a schedule, or inline",
+               "As small flushes keep arriving, what happens to query time, file count, metadata and bytes written under each policy?")
+            info = q(f"SELECT any_value(flush_minutes), any_value(compact_every), any_value(packets) FROM r WHERE {W} AND op = 'ingest_summary'", ["flush_minutes"])
+            if info and info[0][0]:
+                note(f"One flush every {info[0][0]} min for {info[0][2]} packets. 'compact' rewrites and 'inline' flushes to files "
+                     f"every {info[0][1]} flushes. 'inline' keeps new rows in the DuckLake catalog database until then.")
+            cat_kind = q(f"SELECT DISTINCT catalog FROM r WHERE {W} AND op = 'ingest_summary' AND catalog IS NOT NULL", ["catalog"])
+            if cat_kind and cat_kind[0][0] == "file":
+                note("The DuckLake catalog in this run was a local file, so inlined rows never crossed a network. "
+                     "Re-run with a Postgres catalog before judging inlining.", "warn")
+            pols = sorted({r_[0] for r_ in rows}, key=lambda k: ORDER.index(k) if k in ORDER else 99)
+            titles = {"history": "One channel, everything ingested so far", "recent_10min": "One channel, the last 10 minutes",
+                      "asof_all": "Latest value of every channel"}
+            charts([line_chart(f"{titles.get(pr, pr)}: query time as flushes accumulate",
+                               {k: [(r_[2], r_[3]) for r_ in rows if r_[0] == k and r_[1] == pr] for k in pols},
+                               "flushes so far", "ms", logy=True) for pr in ("history", "recent_10min", "asof_all")])
+            st = q(f"""SELECT layout || ':' || policy, flush, data_files, metadata_bytes, bytes_written FROM r
+                       WHERE {W} AND op = 'ingest_state' ORDER BY 1, 2""", ["data_files"])
+            charts([line_chart("Live data files", {k: [(r_[1], max(r_[2], 1)) for r_ in st if r_[0] == k] for k in pols},
+                               "flushes so far", "files", logy=True),
+                    line_chart("Metadata or catalog size (layouts with none are not drawn)",
+                               {k: [(r_[1], r_[3] / 1e6) for r_ in st if r_[0] == k and r_[3]] for k in pols},
+                               "flushes so far", "MB", logy=True),
+                    line_chart("Bytes written to S3 so far", {k: [(r_[1], max(r_[4] or 0, 1) / 1e6) for r_ in st if r_[0] == k] for k in pols},
+                               "flushes so far", "MB")])
+            sm = q(f"""SELECT layout || ':' || policy, flushes, commit_p50_ms, commit_p99_ms, maint_total_s, final_data_files,
+                              bytes_written / 1e6, final_data_bytes / 1e6, write_amplification, metadata_bytes / 1e6, total_s
+                       FROM r WHERE {W} AND op = 'ingest_summary'""", ["write_amplification"])
+            sm.sort(key=lambda r_: ORDER.index(r_[0]) if r_[0] in ORDER else 99)
+            table(["Layout:policy", "Flushes", "Commit p50 ms", "Commit p99 ms", "Maintenance s", "Data files at end", "MB written",
+                   "MB kept", "Written / kept", "Metadata MB", "Total s"],
+                  [[a, b, _n(c), _n(d), _n(e, 1), _n(f), _n(g, 2), _n(h, 2), _n(i, 2) + "x" if i else "", _n(j, 3), _n(k, 1)]
+                   for a, b, c, d, e, f, g, h, i, j, k in sm])
+            last = q(f"""SELECT layout || ':' || policy, probe, wall_s * 1000, http_requests FROM r
+                         WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL
+                         QUALIFY flush = max(flush) OVER (PARTITION BY layout, policy) ORDER BY 2, 1""", ["probe"])
+            h3("Query cost after the last flush")
+            table(["Query", "Layout:policy", "Wall ms", "Requests"],
+                  [[titles.get(b, b), a, _n(c), _n(d, 0)] for a, b, c, d in sorted(last, key=lambda r_: (r_[1], ORDER.index(r_[0]) if r_[0] in ORDER else 99))])
+            bad = q(f"SELECT layout || ':' || policy, count(*) FROM r WHERE {W} AND op = 'ingest_probe' AND correct = false GROUP BY 1", ["correct"])
+            for a, b in bad:
+                note(f"{a}: {b} history probe(s) returned the WRONG row count. Do not trust this policy's timings.", "warn")
+            for a, b in q(f"SELECT DISTINCT layout || ':' || policy, note FROM r WHERE {W} AND op = 'ingest_maint' AND note IS NOT NULL", ["note"]):
+                note(f"{a}: {b}.")
 
     # ---- clients side by side
     if len(run_ids) > 1:

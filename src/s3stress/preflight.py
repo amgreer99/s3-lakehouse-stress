@@ -91,8 +91,8 @@ def preflight(cfg, log=print):
     def duck():
         from . import duck as d
         con = d.connect(cfg, extensions=d.EXTENSIONS)
-        v = con.execute("SELECT version()").fetchone()[0]
-        n = con.execute(f"SELECT count(*) FROM glob('{cfg.scratch.url()}/**')").fetchone()[0]
+        v = con.execute("SELECT version()").fetchall()[0][0]
+        n = con.execute(f"SELECT count(*) FROM glob('{cfg.scratch.url()}/**')").fetchall()[0][0]
         return f"DuckDB {v} with httpfs, ducklake, avro, iceberg; sees {n} scratch object(s)"
     check("DuckDB reaches the bucket", duck, "install extensions (pip install '.[offline-ext]' if the host cannot reach "
           "extensions.duckdb.org); for TLS errors set s3.ca_bundle")

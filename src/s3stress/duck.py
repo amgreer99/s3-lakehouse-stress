@@ -14,12 +14,10 @@ EXTENSIONS = ("httpfs", "ducklake", "avro", "iceberg")
 
 
 def load_extension(con, name):
-    """LOAD, then INSTALL from the extension server, then fall back to the duckdb-extension-<name> wheel."""
-    try:
+    """Load an extension: one already installed, else the duckdb-extension-<name> wheel, else the extension server."""
+    if con.execute("SELECT count(*) FROM duckdb_extensions() WHERE extension_name = ? AND installed", [name]).fetchall()[0][0]:
         con.execute(f"LOAD {name}")
         return
-    except duckdb.Error:
-        pass
     spec = importlib.util.find_spec(f"duckdb_extension_{name}")
     if spec and spec.submodule_search_locations:
         files = glob.glob(os.path.join(spec.submodule_search_locations[0], "extensions", "*", f"{name}.duckdb_extension"))
@@ -116,7 +114,7 @@ def http_stats(con):
 
 def timed(con, sql, fetch=True):
     """Run one statement. Returns (rows or None, measurements): wall time, planner time, request counts."""
-    prof = os.path.join(con.execute("SELECT current_setting('temp_directory')").fetchone()[0], f"prof_{os.getpid()}.json")
+    prof = os.path.join(con.execute("SELECT current_setting('temp_directory')").fetchall()[0][0], f"prof_{os.getpid()}.json")
     os.makedirs(os.path.dirname(prof), exist_ok=True)
     if os.path.exists(prof):
         os.remove(prof)

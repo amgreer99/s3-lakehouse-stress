@@ -7,8 +7,8 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 
 - **Synthetic data only.** Never upload real telemetry, and never put credentials, keys, internal hostnames or
   controlled technical data in this repository, a commit, an issue or a published result.
-- **Credentials stay out of files.** `config.toml` is git-ignored and still must not contain keys. Use environment
-  variables or `~/.aws/credentials` profiles. Never print a secret key.
+- **Credentials stay out of files.** `config.toml` is git-ignored and still must not contain keys or a Postgres
+  password. Use environment variables, `~/.aws/credentials` profiles and `~/.pgpass`. Never print a secret.
 - **Only `s3stress generate` writes to the source bucket.** Do not write, move or delete anything there by any
   other means (no `aws s3 rm`, no ad-hoc scripts). Deleting the dataset is the person's decision.
 - **All test writes stay under the scratch prefix.** The code enforces it (`s3.Scratch`). Do not bypass it, do not
@@ -32,7 +32,7 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
    failure wants `ca_bundle`, never `verify_tls = false` unless the person says so.
 4. `s3stress run plans/smoke.toml`, `s3stress report <id>`, and read the report yourself before going on.
 5. `s3stress generate` (full), then the plans in order: `01-raw` (quiet window), `02-layouts-build`,
-   `03-layouts-query`, `04-maintenance`. Use `tmux`; resume with `--run-id`.
+   `03-layouts-query`, `04-maintenance`, `05-ingest`. Use `tmux`; resume with `--run-id`.
 6. `s3stress report` each run, `s3stress publish` each run, and hand the person the report files with a short
    summary.
 7. Ask before `s3stress cleanup --lake` or `--all`: a laptop comparison may still need the lake area.
@@ -55,10 +55,14 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 
 - Layout: `src/s3stress/` has `config.py`, `s3.py` (guarded access), `load.py` (load generator), `generate.py` and
   `dataset.py` (step 1), `lake.py` (staging, variants, layout builders, readers), `queries.py`, `duck.py` (DuckDB
-  connection and request counting), `scenarios/` (`raw.py`, `layouts.py`, `maintenance.py`), `runner.py`,
+  connection and request counting), `scenarios/` (`raw.py`, `layouts.py`, `maintenance.py`, `ingest.py`), `runner.py`,
   `results.py`, `report.py`, `preflight.py`, `cli.py`.
 - A new scenario is a function decorated with `@scenario(name, question)` that calls `run.record(...)`. Add it to
   [docs/scenarios.md](docs/scenarios.md) and [docs/results.md](docs/results.md), and to the end-to-end test.
+- Never run `CHECKPOINT` on an attached DuckLake inside a measurement: it triggers DuckLake maintenance and changes
+  what is being measured.
+- This study turns DuckLake inlining on in `maint.ingest` on purpose, in private tables. Do not carry that into the
+  lakehouse repositories, whose rules forbid it.
 - Never change what an existing query or scenario means; add a new id instead, so old runs stay comparable.
 - Keep [docs/limitations.md](docs/limitations.md) honest when you add or remove a limitation.
 - Charts in `report.py` follow fixed rules: colour follows the layout (never its rank), one y axis per chart, a

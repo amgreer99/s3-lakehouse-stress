@@ -30,6 +30,13 @@ start = "2026-01-01T00:00:00Z"
 days = 270                      # about 100 GB at about 1.1 bytes a row [arithmetic]; `generate --days N` overrides
 seed = 0
 
+[catalog]
+# Where DuckLake keeps its catalog. "" = a DuckDB file in work_dir: no network hop, one client process at a time,
+# and other clients get a published copy. A Postgres connection string makes it a shared catalog server, which is
+# what production would use and what inlining needs to be judged fairly. Put NO password here: use ~/.pgpass or
+# the PGPASSWORD environment variable. Example: "dbname=lakecat host=catalog.example.internal port=5432 user=lake"
+ducklake_postgres = ""
+
 [local]
 work_dir = "work"               # local catalogs, DuckDB spill space, staging. Put it on fast local disk
 results_dir = "results"

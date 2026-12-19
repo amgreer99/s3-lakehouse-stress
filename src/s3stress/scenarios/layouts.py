@@ -19,10 +19,12 @@ def stage(run, p):
     lake.stage(run, int(p.get("days", 1)))
 
 
-@scenario("layout.variant", "Re-cut staged days into files of a given duration (small-file sweep)")
+@scenario("layout.variant", "Re-cut staged days under a partitioning strategy (channel grouping x time span per file)")
 def variant(run, p):
-    lake.make_variant(run, p["variant"], int(p.get("chunk_minutes", 1440)), int(p.get("days", 1)),
-                      by_packet=bool(p.get("by_packet", True)), workers=p.get("workers"), profile=p["_profile"])
+    group = p.get("group", "packet" if p.get("by_packet", True) else "all")
+    lake.make_variant(run, p["variant"], int(p.get("days", 1)), chunk_minutes=int(p.get("chunk_minutes", 1440)),
+                      group=group, period_days=int(p.get("period_days", 1)), workers=p.get("workers"),
+                      profile=p["_profile"])
 
 
 @scenario("layout.build", "Build layout metadata over a variant (index file, DuckLake catalog, Iceberg metadata)")
@@ -52,7 +54,9 @@ def query(run, p):
         modes = [(l, False) for l in layouts] + ([("hive", True)] if p.get("hive_naive") and "hive" in layouts else [])
         for layout, naive in modes:
             name = "hive_naive" if naive else layout
-            common = dict(variant=v, layout=name, n_files=n_files, chunk_minutes=meta["chunk_minutes"], days=len(days))
+            n_days = queries.span_days(days)
+            common = dict(variant=v, layout=name, n_files=n_files, chunk_minutes=meta["chunk_minutes"], days=n_days,
+                          group=meta["group"], period_days=meta["period_days"])
             try:
                 for mode in (["cold", "warm"] if p.get("warm", True) else ["cold"]):
                     r = lake.Reader(cfg, v, layout, profile=p["_profile"], cold=(mode == "cold"))

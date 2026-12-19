@@ -51,12 +51,18 @@ class Config:
     profiles: dict
     limits: dict
     tools: dict
+    catalog: dict = dataclasses.field(default_factory=dict)
     client_label: str = "unlabelled"   # where this client runs ("vm", "laptop"); stamped on every result row
 
     def profile(self, name):
         if name not in self.profiles:
             raise ConfigError(f"profile {name!r} is not defined in {self.path}; have {sorted(self.profiles)}")
         return self.profiles[name]
+
+    @property
+    def ducklake_postgres(self):
+        """libpq connection string of the Postgres that holds DuckLake catalogs, or "" for a local DuckDB file."""
+        return str(self.catalog.get("ducklake_postgres", "")).strip()
 
     @property
     def dataset_name(self):
@@ -108,5 +114,6 @@ def load(path=None):
         profiles=profiles,
         limits={**DEFAULT_LIMITS, **raw.get("limits", {})},
         tools=raw.get("tools", {}),
+        catalog=raw.get("catalog", {}),
         client_label=str(raw.get("client", {}).get("label", "unlabelled")),
     )

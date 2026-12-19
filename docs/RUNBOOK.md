@@ -47,6 +47,7 @@ Edit `config.toml`:
 | `[s3.source]`, `[s3.scratch]` | Bucket names and a prefix each. Keep the default prefix `s3stress` unless it collides |
 | `profile` / `write_profile` | Names of AWS profiles, only if you use `~/.aws/credentials` instead of environment variables |
 | `[profiles.ops]` | Set `threads`, `memory_limit` and `cpus` to the size of the operational host (about half the VM) |
+| `[catalog] ducklake_postgres` | Leave `""` for a first pass. For the real comparison, a libpq string for a Postgres database the VM can reach (`dbname=... host=... user=...`), with the password in `~/.pgpass` or `PGPASSWORD`. Needed to judge inlining and the cost of a catalog server |
 | `[local] work_dir` | A directory on fast local disk with tens of GB free (catalog files, DuckDB spill space) |
 
 Credentials: either `export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...` in the shell that runs the tool, or
@@ -85,14 +86,20 @@ Run the plans in this order. Each `run` prints its run id; `--run-id <id>` resum
 
 ```bash
 s3stress run plans/01-raw.toml             # QUIET WINDOW. ~1.5 to 2 h. Loads the storage hard
-s3stress run plans/02-layouts-build.toml   # hours; dominated by the 1-minute variant (743,040 files)
+s3stress run plans/02-layouts-build.toml   # many hours; dominated by ch_day (150,690 files) and 1min_pkt (743,040)
 s3stress run plans/03-layouts-query.toml   # read only
 s3stress run plans/04-maintenance.toml     # private copies, cleaned up afterwards
-s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id>
+s3stress run plans/05-ingest.toml          # compaction against inlining; set [catalog] ducklake_postgres first
+s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id> ; s3stress report <ingest id>
 ```
 
 A shorter first pass that still shows every curve: in `02-layouts-build.toml` set `layout.stage` days to 30 and
-delete the `variant.1min` step (and `1min_pkt` from the variant lists in 02, 03 and 04).
+delete the `f.1min` and `s.ch_day` steps (and `1min_pkt` and `ch_day` from the variant lists in 02, 03 and 04).
+
+The Postgres catalog: a database on any server the VM can reach is enough (`createdb lakecat`). Each variant's
+catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. To watch
+what the catalog server costs, record its CPU, memory and `pg_stat_statements` during `05-ingest.toml`; the harness
+does not collect those.
 
 While it runs: `s3stress status <run id>` shows each step; `results/<run id>/run.log` is the live log.
 
@@ -129,7 +136,7 @@ ratio. That ratio per layout is the evidence for whether a catalog matters more 
 from the storage. `plans/01-raw.toml` can also be run from the laptop to compare link ceilings (it writes
 short-lived objects and loads the storage, so the quiet-window rule applies).
 
-Do not run `02-layouts-build.toml` or `04-maintenance.toml` from the laptop: they move a lot of data through the
+Do not run `02-layouts-build.toml`, `04-maintenance.toml` or `05-ingest.toml` from the laptop: they move a lot of data through the
 client.
 
 ## 6. Cleanup

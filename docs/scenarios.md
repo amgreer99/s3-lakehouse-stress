@@ -38,20 +38,34 @@ difference between them is metadata and planning cost only.
 | `ducklake` | Asks a SQL catalog (a DuckDB file here) for files and statistics | The catalog location |
 | `iceberg` | Reads a pointer, then metadata files in the bucket (manifest list, manifests) | The pointer location |
 
-A *variant* is the same rows cut into different file sizes:
+A *variant* is the same rows cut under a partitioning strategy. Two choices define it:
 
-| Variant | Files per day at 5,023 channels | Meaning |
+| Choice | Plan key | Values |
 |---|---|---|
-| `day` | 1 | One large file a day holding every packet |
-| `base`, `day_pkt` | 172 | The accepted layout: one file per day and packet |
-| `hour_pkt` | 4,128 | Hourly flushes, never compacted |
-| `10min_pkt` | 24,768 | Ten-minute flushes, never compacted |
-| `1min_pkt` | 247,680 | One-minute flushes, never compacted: the small-file problem out of hand |
+| **Which channels share a file** | `group` | `"all"` (every channel), `"packets:N"` (N packets together), `"packet"` (one packet, about 30 channels that are sampled together), `"channel"` (one channel) |
+| **How long a file spans** | `period_days`, or `chunk_minutes` below a day | 1, 7, 30 days; or 1440, 60, 10, 1 minutes (sub-day cuts need `group` packet or channel) |
+
+Inside every file, rows are sorted by channel and then time, so one channel is always a contiguous block.
+
+Keys look like `telemetry/date=<first day covered>/<pkt|pg|ch>=<id>/part-XXXX.parquet`; the group directory is
+absent for `"all"`. The Hive layout's path predicates follow the strategy automatically.
+
+The shipped plans build these (files per day at 5,023 channels in 172 packets):
+
+| Variant | Channels per file | File spans | Files | Why it is there |
+|---|---|---|---|---|
+| `all_day` | every channel | 1 day | 1 a day | The big-file extreme |
+| `pg10_day` | 10 packets | 1 day | 18 a day | The middle ground |
+| `pkt_day`, `base`, `day_pkt` | one packet | 1 day | 172 a day | The layout the lakehouse work settled on |
+| `ch_day` | one channel | 1 day | 5,023 a day | **The existing TSDB's shape** (typed, without its rollup pyramid) |
+| `pkt_week`, `pkt_month` | one packet | 7, 30 days | 172 a period | Where time compaction usually ends up |
+| `ch_month` | one channel | 30 days | 5,023 a month | Per-channel files at a workable size |
+| `hour_pkt`, `10min_pkt`, `1min_pkt` | one packet | 60, 10, 1 min | 4,128 to 247,680 a day | Flushes never compacted: the small-file problem |
 
 | Scenario | What it does | Parameters |
 |---|---|---|
 | `layout.stage` | Server-side copies N days from the source bucket into `lake/base`. Records copy rate | `days` |
-| `layout.variant` | Re-cuts N staged days into `chunk_minutes` files (or one file a day with `by_packet = false`). Its duration is the **cost of repartitioning** | `variant`, `chunk_minutes`, `days`, `by_packet` |
+| `layout.variant` | Re-cuts N staged days under a strategy. Its duration is the **cost of repartitioning** to it | `variant`, `days`, `group` packet, `period_days` 1, `chunk_minutes` 1440 |
 | `layout.build` | Builds each layout's metadata over the variants. Records build time and metadata size | `variants`, `layouts` |
 | `layout.query` | Runs the query set on each layout and variant. **Read only** | `variants`, `layouts`, `queries`, `repeats` 3, `warm` true, `hive_naive` false |
 
@@ -75,7 +89,7 @@ the same fingerprint. **A query whose layouts disagree must not be timed** (the 
 Request counts are the most portable number here: they do not depend on the client machine. Wall time does, which
 is why the same plan is run from the VM and the laptop.
 
-## Layer 3b: maintenance
+## Layer 3b: one-off maintenance
 
 Both scenarios work on private copies under `lake/tmp-<run id>-...` and delete them afterwards.
 
@@ -99,3 +113,48 @@ How each layout compacts, which is itself part of the finding:
 - `iceberg`: PyIceberg has no native compaction, so this is an `overwrite` per day and packet. Production Iceberg
   would use Spark or Trino `rewrite_data_files`. PyIceberg's snapshot expiry does not delete data files, so storage
   after cleanup still includes the old files.
+
+## Layer 3c: ingest policies (`maint.ingest`)
+
+The question: data arrives in small flushes, so what should be done about the small files, and what does each
+answer cost? The scenario replays some hours of one staged day as a stream of flushes, once per layout and policy,
+in private copies that are deleted afterwards.
+
+| Policy | What happens to each flush | Then |
+|---|---|---|
+| `<layout>:none` | Written as one small file per packet and committed | Nothing. Files pile up |
+| `<layout>:compact` | Same | Every `compact_every` flushes, the files since the last compaction are rewritten as one per packet |
+| `ducklake:inline` | Rows are inserted into the **catalog database**; no file is written | Every `compact_every` flushes, `ducklake_flush_inlined_data` writes them out as Parquet |
+
+So compaction writes everything at least twice, and inlining writes it once but stores live rows in the catalog.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `hours` | 6 | Length of the stream |
+| `flush_minutes` | 1 | Minutes of data per flush |
+| `packets` | 20 | How many packets take part (172 is every channel) |
+| `compact_every` | 60 | Flushes between maintenance |
+| `probe_every` | 30 | Flushes between measurements |
+| `policies` | all eight | Any of `hive:none`, `hive:compact`, `index:compact`, `ducklake:none`, `ducklake:compact`, `ducklake:inline`, `iceberg:none`, `iceberg:compact` |
+
+What it records as the stream goes on:
+
+- **Commit time** of every flush (p50, p99).
+- **Three probe queries** at each measurement: one channel over the last 10 minutes, the latest value of every
+  channel, and one channel over everything ingested so far. The last one is checked against the exact expected row
+  count; a policy that loses or doubles rows is flagged and must not be timed.
+- **Live data files, metadata or catalog size, and bytes written to S3 so far.**
+- At the end: **written / kept**, the write amplification. 1.0 means every byte was written once.
+
+Reading it:
+
+- Query time under `none` climbing with the flush count is the small-file problem arriving.
+- `compact` should hold query time flat at the price of "written / kept" above 1 and maintenance seconds.
+- `inline` should hold query time flat with "written / kept" near 1, at the price of catalog size and catalog load.
+  **Judge it only with `[catalog] ducklake_postgres` set.** With the local-file catalog the inlined rows never cross
+  a network, and the report says so in a warning.
+- DuckLake's merge re-merges earlier output up to its target file size, so its amplification can exceed a plain
+  rewrite's. That is a property of the policy as configured here, and worth seeing.
+
+This scenario turns DuckLake inlining on deliberately. The lakehouse project's own rules forbid inlining for
+telemetry; this study exists to measure whether that rule costs anything.
