@@ -92,9 +92,51 @@ def _ducklake_live(con, cfg, name):
     return int(n), int(b)
 
 
+def _is_data(root, k):
+    return k.startswith(root + "/telemetry/") or "/_ducklake_data/" in k or "/_iceberg/lake/telemetry/data/" in k
+
+
 def _data_objects(sc, root):
-    return {k: s for k, s in sc.list(root + "/", with_size=True)
-            if k.startswith(root + "/telemetry/") or "/_ducklake_data/" in k or "/_iceberg/lake/telemetry/data/" in k}
+    return {k: s for k, s in sc.list(root + "/", with_size=True) if _is_data(root, k)}
+
+
+def _inline_state(con, cfg, name, vacuum=False):
+    """What Postgres holds for a DuckLake's inlined rows (limitation 20): rows in the inlined tables, Postgres's own
+    live and dead tuple counters, when autovacuum last ran, and the tables' size. With vacuum=True a manual VACUUM
+    (plain, not FULL) runs on each inlined table and the size is read again. None without a Postgres catalog.
+    The tuple counters are Postgres's statistics: they lag the truth by about a second and are estimates."""
+    if not cfg.ducklake_postgres:
+        return None
+    lake._pg_admin(con, cfg)
+    schema = lake.ducklake_schema(name)
+    pgq = lambda sql: con.execute(f"SELECT * FROM postgres_query('pgadmin', $pg$ {sql} $pg$)").fetchall()    # noqa: E731
+    stats = ("SELECT relname::text, coalesce(n_live_tup, 0)::BIGINT, coalesce(n_dead_tup, 0)::BIGINT, last_autovacuum::text, "
+             "coalesce(autovacuum_count, 0)::BIGINT, pg_relation_size(relid)::BIGINT, pg_total_relation_size(relid)::BIGINT "
+             # one table per table and schema version; not ducklake_inlined_data_tables, which is their registry
+             f"FROM pg_stat_user_tables WHERE schemaname = '{schema}' AND relname ~ '^ducklake_inlined_data_[0-9]+_[0-9]+$'")
+    rows = pgq(stats)
+    out = dict(inlined_tables=len(rows), inlined_rows=0, inlined_rows_current=0,
+               n_live_tup=sum(r[1] for r in rows), n_dead_tup=sum(r[2] for r in rows),
+               last_autovacuum=max((r[3] for r in rows if r[3]), default=None), autovacuum_count=sum(r[4] for r in rows),
+               inlined_relation_bytes=sum(r[5] for r in rows), inlined_total_bytes=sum(r[6] for r in rows),
+               catalog_bytes=lake.ducklake_bytes(con, cfg, name))
+    for r in rows:
+        try:           # "current" = rows no flush or delete has ended yet (DuckLake's own bookkeeping column)
+            n, cur = pgq(f'SELECT count(*)::BIGINT, (count(*) FILTER (WHERE _ducklake_end_snapshot IS NULL))::BIGINT '
+                         f'FROM "{schema}"."{r[0]}"')[0]
+        except Exception:                          # a DuckLake version that names the column differently
+            n, cur = pgq(f'SELECT count(*)::BIGINT FROM "{schema}"."{r[0]}"')[0][0], None
+        out["inlined_rows"] += int(n)
+        out["inlined_rows_current"] = None if cur is None or out["inlined_rows_current"] is None else out["inlined_rows_current"] + int(cur)
+    if vacuum:
+        t0 = time.perf_counter()
+        for r in rows:
+            con.execute(f"""CALL postgres_execute('pgadmin', 'VACUUM "{schema}"."{r[0]}"', use_transaction=false)""")
+        after = pgq(stats)
+        out.update(vacuum_s=time.perf_counter() - t0, inlined_relation_bytes_after_vacuum=sum(r[5] for r in after),
+                   inlined_total_bytes_after_vacuum=sum(r[6] for r in after),
+                   catalog_bytes_after_vacuum=lake.ducklake_bytes(con, cfg, name))
+    return out
 
 
 def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
@@ -112,6 +154,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
     probe_ch = int(stream[probe_pkt][0].column("channel_id")[0].as_py())
     rows_per_flush = sum(stream[k][0].num_rows for k in packets)
     sc.delete_prefix(root + "/")
+    lake.claim(sc, root)
     sc.put(f"{root}/_variant.json", json.dumps(dict(variant=tmp, chunk_minutes=flush_min, group="packet", period_days=1)))
     sc.cl.copy({"Bucket": sc.bucket, "Key": f"{lake.vroot(sc, 'base')}/dictionary.parquet"}, sc.bucket,
                sc.check(f"{root}/dictionary.parquet"))
@@ -152,15 +195,40 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
     files, pending = [], []          # live data files this harness wrote; those written since the last compaction
     grace = []                       # scheme: replaced files kept for one more cycle so a reader mid-query still finds them
     seen = {}                        # every data object ever observed: key -> size (for bytes written in total)
+    seen_meta = {}                   # Iceberg: every metadata object ever observed (they are written once, never changed)
     commit_lat, maint_s, ch_rows = [], 0.0, 0
     meter = PhaseMeter()
-    state = dict(compacted=0, meta_peak=0, wal0=_pg_wal(con, cfg) if layout == "ducklake" else None)
+    vacuum_probe = bool(p.get("vacuum_probe"))
+    state = dict(compacted=0, meta_peak=0, meta_written=0, stats_s=0.0, wal0=_pg_wal(con, cfg) if layout == "ducklake" else None)
     flush_ms = flush_min * 60_000
 
     def observe():
-        cur = _data_objects(sc, root)
+        everything = dict(sc.list(root + "/", with_size=True))
+        cur = {k: s for k, s in everything.items() if _is_data(root, k)}
         seen.update(cur)
+        if layout == "iceberg":
+            seen_meta.update({k: s for k, s in everything.items()
+                              if "/_iceberg/" in k and k not in cur and not k.endswith("/latest.json")})
         return cur
+
+    def meta_put(key, body):
+        """PUT a metadata object the layout needs (index, marker, Iceberg pointer) and charge its bytes to the layout."""
+        sc.put(key, body)
+        state["meta_written"] += len(body.encode() if isinstance(body, str) else body)
+
+    def inline_state(stage, i, vacuum=False):
+        """Limitation 20: what Postgres holds for the inlined rows at this point. Its time is kept out of the
+        maintenance duration."""
+        if not (inline and cfg.ducklake_postgres):
+            return
+        t0 = time.perf_counter()
+        try:
+            run.record(op="inline_state", flush=i + 1, stage=stage, vacuumed=vacuum, **common,
+                       **_inline_state(con, cfg, tmp, vacuum=vacuum))
+        except Exception as e:
+            run.record(op="inline_state", flush=i + 1, stage=stage, **common,
+                       error=" ".join(f"{type(e).__name__}: {e}".split())[:300])
+        state["stats_s"] += time.perf_counter() - t0
 
     def live():
         """(files, bytes) a reader of the current table state has to consider. Anything else on the bucket is left over."""
@@ -257,17 +325,20 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
         nonlocal files, pending, grace
         if layout == "ducklake":
             if inline:
-                lake.ducklake_maintain(con, tmp, "flush")
+                inline_state("before flush", i)
+                lake.ducklake_maintain(con, cfg, sc, tmp, "flush")
                 how = "ducklake_flush_inlined_data"
+                inline_state("after flush", i, vacuum=vacuum_probe)
             else:
                 if not pending:
                     return None
-                lake.ducklake_maintain(con, tmp, "merge")
+                lake.ducklake_maintain(con, cfg, sc, tmp, "merge")
                 how = "ducklake_merge_adjacent_files"
             observe()
             metadata_bytes()
-            lake.ducklake_maintain(con, tmp, "expire")
-            lake.ducklake_maintain(con, tmp, "cleanup")
+            lake.ducklake_maintain(con, cfg, sc, tmp, "expire")
+            lake.ducklake_maintain(con, cfg, sc, tmp, "cleanup")
+            inline_state("after expire and cleanup", i, vacuum=vacuum_probe)
             pending = []
             return how + ", expire snapshots, clean up old files"
         if not pending:
@@ -282,9 +353,9 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
             files = [f for f in files if f["key"] not in old] + new
             observe()
             if layout == "index":                                   # the index swap is the commit; then delete
-                sc.put(f"{root}/_index.parquet", lake.index_bytes(sc, files))
+                meta_put(f"{root}/_index.parquet", lake.index_bytes(sc, files))
             if layout == "scheme":                                  # the marker is the commit; delete one cycle later
-                sc.put(f"{root}/_compacted.json", json.dumps(dict(flushes=i + 1)))
+                meta_put(f"{root}/_compacted.json", json.dumps(dict(flushes=i + 1)))
                 state["compacted"] = i + 1
                 sc.delete_keys(grace)
                 grace = list(old)
@@ -309,7 +380,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
                 note += ", expire snapshots"
             except Exception as e:
                 note += f" (expire snapshots failed: {type(e).__name__})"
-            sc.put(f"{root}/_iceberg/latest.json", json.dumps(dict(metadata_location=tbl.metadata_location)))
+            meta_put(f"{root}/_iceberg/latest.json", json.dumps(dict(metadata_location=tbl.metadata_location)))
             # PyIceberg has no orphan-file removal, so the harness deletes data objects the table no longer names.
             keep = {urllib.parse.urlparse(p_).path.lstrip("/") for p_ in tbl.inspect.files().column("file_path").to_pylist()}
             orphans = [k for k in _data_objects(sc, root) if k not in keep]
@@ -334,7 +405,7 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
                         files += new
                         pending += new
                         if layout == "index":
-                            sc.put(f"{root}/_index.parquet", lake.index_bytes(sc, files))
+                            meta_put(f"{root}/_index.parquet", lake.index_bytes(sc, files))
                         elif layout == "ducklake":
                             con.execute("CALL ducklake_add_data_files('lake', 'telemetry', [" + ", ".join(f"'{u}'" for u in urls) + "])")
                         elif layout == "iceberg":
@@ -343,10 +414,10 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
                 ch_rows += int((stream[probe_pkt][i].column("channel_id").to_numpy() == probe_ch).sum())
                 if policy != "none" and (i + 1) % compact_every == 0:
                     observe()
-                    t0 = time.perf_counter()
+                    t0, s0 = time.perf_counter(), state["stats_s"]
                     with meter("maintenance"):
                         how = maintain(i)
-                    dt = time.perf_counter() - t0
+                    dt = time.perf_counter() - t0 - (state["stats_s"] - s0)
                     maint_s += dt
                     observe()
                     run.record(op="ingest_maint", flush=i + 1, **common, duration_s=dt, note=how)
@@ -359,6 +430,20 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
         wal = _pg_wal(con, cfg) if layout == "ducklake" else None
         cat_written = (wal - state["wal0"]) if wal is not None and state["wal0"] is not None else \
             (state["meta_peak"] if layout == "ducklake" else None)
+        # What each layout had to write besides data files. Every layout is charged for its own metadata.
+        if layout == "ducklake":
+            meta_written = cat_written
+            meta_how = ("Postgres WAL bytes: the whole server's, and they include full-page images after each checkpoint"
+                        if wal is not None else "peak size of the local catalog file (a lower bound)")
+        elif layout == "iceberg":
+            meta_written = sum(seen_meta.values()) + state["meta_written"]
+            meta_how = "every metadata, manifest and pointer object PUT (the local SQLite catalog is not counted)"
+        elif layout == "index":
+            meta_written, meta_how = state["meta_written"], "every rewrite of _index.parquet"
+        elif layout == "scheme":
+            meta_written, meta_how = state["meta_written"], "every PUT of the compaction marker"
+        else:
+            meta_written, meta_how = 0, "none: the layout keeps no metadata"
         run.record(op="ingest_summary", **common, flushes=n_flush, rows=n_flush * rows_per_flush,
                    total_s=time.perf_counter() - t_all, commit_total_s=sum(commit_lat), maint_total_s=maint_s,
                    bytes_written=written, final_data_bytes=b_live, final_data_files=n_live,
@@ -367,12 +452,15 @@ def _one(run, p, layout, policy, stream, day0, n_flush, date, profile):
                    catalog_bytes_written=cat_written,
                    catalog_bytes_written_how=None if layout != "ducklake" else
                    ("postgres WAL bytes (whole server)" if wal is not None else "peak size of the catalog file"),
-                   write_amplification_total=((written + (cat_written or 0)) / b_live) if b_live else None,
+                   metadata_bytes_written=meta_written, metadata_bytes_written_how=meta_how,
+                   write_amplification_total=((written + (meta_written or 0)) / b_live) if b_live else None,
                    metadata_bytes=metadata_bytes(), metadata_peak_bytes=state["meta_peak"],
                    rows_per_flush=rows_per_flush, inline_row_limit=inline_limit if inline else None,
                    **{f"commit_{k}": v for k, v in percentiles(commit_lat).items()})
         for row in meter.rows():
             run.record(op="phase_resources", **common, **row)
+        # After everything else is recorded, so the VACUUM cannot change any number above.
+        inline_state("end of policy", n_flush - 1, vacuum=True)
         run.log(f"  ingest {layout}:{policy}: {n_flush} flushes, commit p50 {percentiles(commit_lat)['p50_ms']:.0f} ms, "
                 f"{n_live:,} live data files ({len(cur) - n_live:,} left over), wrote {written / 1e6:,.1f} MB for "
                 f"{b_live / 1e6:,.1f} MB live")

@@ -143,3 +143,15 @@ packets = 3
 compact_every = 10
 probe_every = 5
 policies = ["ducklake:inline_part"]
+
+[[step]]
+id = "ingest.vacuum"
+scenario = "maint.ingest"      # limitation 20: VACUUM the inlined tables after each flush and cleanup, and size them
+allow_local_catalog = true
+vacuum_probe = true
+hours = 1
+flush_minutes = 2
+packets = 3
+compact_every = 10
+probe_every = 5
+policies = ["ducklake:inline"]

@@ -36,3 +36,14 @@ packets = 20
 compact_every = 60
 probe_every = 30
 policies = ["ducklake:inline", "ducklake:inline_part"]
+
+[[step]]
+id = "ingest.1min.vacuum"
+scenario = "maint.ingest"     # limitation 20: does the catalog shrink after a flush once Postgres is vacuumed?
+vacuum_probe = true           # a manual VACUUM after each flush and each cleanup; compare its sizes with ingest.1min
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 60
+probe_every = 30
+policies = ["ducklake:inline"]

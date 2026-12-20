@@ -423,11 +423,21 @@ def report(cfg, run_ids, out=None):
                            "Requests", "of which LIST", "MB read"],
                           [[r_[0], GROUP_NAMES.get(r_[12], r_[12]), _span(r_[13], r_[4]), r_[11], _n(r_[3]), LAYOUT_NAMES.get(r_[1], r_[1]),
                             _n(r_[5]), _n(r_[6]), _n(r_[7], 0), _n(r_[8], 0), _n(r_[9], 2)] for r_ in qr])
-            op_rows = q(f"""SELECT variant, layout, median(open_s) * 1000, median(http_requests) FROM r
+            setup = "median(scheme_setup_s) * 1000, median(scheme_setup_requests)" if "scheme_setup_s" in have else "NULL, NULL"
+            op_rows = q(f"""SELECT variant, layout, median(open_s) * 1000, median(http_requests), {setup} FROM r
                             WHERE {W} AND op = 'open' AND mode = 'cold' GROUP BY 1, 2 ORDER BY 1, 2""", ["open_s"])
             if op_rows:
                 h3("Cost of connecting, before the first query")
-                table(["Variant", "Layout", "Open ms", "Requests"], [[a, LAYOUT_NAMES.get(b, b), _n(c), _n(d, 0)] for a, b, c, d in op_rows])
+                if any(r_[1] == "scheme" for r_ in op_rows):
+                    note("Fixed scheme, best case: its per-query numbers assume the reader already holds the layout's fixed "
+                         "facts (which days exist and which packet each channel is in). Loading those facts is timed here, "
+                         "once per connection, not in each query: 'Open ms' includes it, and 'of which setup' shows it "
+                         "alone with the requests it made (they are made by boto3, so they are not in 'Requests'). A reader "
+                         "that has the facts compiled in or cached pays none of it; one that fetches them per query pays "
+                         "it every time.")
+                table(["Variant", "Layout", "Open ms", "Requests", "of which setup ms", "Setup requests"],
+                      [[a, LAYOUT_NAMES.get(b, b), _n(c), _n(d, 0), _n(e) if e is not None else "", _n(f, 0) if f is not None else ""]
+                       for a, b, c, d, e, f in op_rows])
             b_rows = q(f"""SELECT variant, layout, n_files, data_bytes, metadata_bytes, duration_s FROM r
                            WHERE {W} AND op = 'build_layout' AND scenario = 'layout.build' ORDER BY n_files, layout""", ["metadata_bytes"])
             if b_rows:
@@ -472,71 +482,114 @@ def report(cfg, run_ids, out=None):
                   [[LAYOUT_NAMES.get(a, a), b, _n(c), _n(d), _n(e, 1), _n(f), _n(g), _n(h, 0)] for a, b, c, d, e, f, g, h in s_rows])
 
         # ---- ingest policies
-        rows = q(f"""SELECT layout || ':' || policy, probe, flush, wall_s * 1000, http_requests FROM r
-                     WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL ORDER BY 1, 2, 3""", ["probe", "policy"])
-        if rows:
-            h2("Ingest policies: never compact, compact on a schedule, or inline",
-               "As small flushes keep arriving, what happens to query time, file count, metadata and bytes written under each policy?")
-            info = q(f"SELECT any_value(flush_minutes), any_value(compact_every), any_value(packets) FROM r WHERE {W} AND op = 'ingest_summary'", ["flush_minutes"])
-            if info and info[0][0]:
-                note(f"One flush every {info[0][0]} min for {info[0][2]} packets. 'compact' rewrites and 'inline' flushes to files "
-                     f"every {info[0][1]} flushes. 'inline' keeps new rows in the DuckLake catalog database until then.")
-            cat_kind = q(f"SELECT DISTINCT catalog FROM r WHERE {W} AND op = 'ingest_summary' AND catalog IS NOT NULL", ["catalog"])
-            if cat_kind and cat_kind[0][0] == "file":
-                note("The DuckLake catalog in this run was a local file, so inlined rows never crossed a network. "
-                     "Re-run with a Postgres catalog before judging inlining.", "warn")
-            pols = sorted({r_[0] for r_ in rows}, key=lambda k: ORDER.index(k) if k in ORDER else 99)
-            titles = {"history": "One channel, everything ingested so far", "recent_10min": "One channel, the last 10 minutes",
-                      "asof_all": "Latest value of every channel"}
-            charts([line_chart(f"{titles.get(pr, pr)}: query time as flushes accumulate",
-                               {k: [(r_[2], r_[3]) for r_ in rows if r_[0] == k and r_[1] == pr] for k in pols},
-                               "flushes so far", "ms", logy=True) for pr in ("history", "recent_10min", "asof_all")])
-            st = q(f"""SELECT layout || ':' || policy, flush, data_files, metadata_bytes, bytes_written FROM r
-                       WHERE {W} AND op = 'ingest_state' ORDER BY 1, 2""", ["data_files"])
-            charts([line_chart("Live data files", {k: [(r_[1], max(r_[2], 1)) for r_ in st if r_[0] == k] for k in pols},
-                               "flushes so far", "files", logy=True),
-                    line_chart("Metadata or catalog size (layouts with none are not drawn)",
-                               {k: [(r_[1], r_[3] / 1e6) for r_ in st if r_[0] == k and r_[3]] for k in pols},
-                               "flushes so far", "MB", logy=True),
-                    line_chart("Bytes written to S3 so far", {k: [(r_[1], max(r_[4] or 0, 1) / 1e6) for r_ in st if r_[0] == k] for k in pols},
-                               "flushes so far", "MB")])
-            sm = q(f"""SELECT layout || ':' || policy, flushes, commit_p50_ms, commit_p99_ms, maint_total_s, final_data_files,
-                              bytes_written / 1e6, final_data_bytes / 1e6, write_amplification, metadata_bytes / 1e6, total_s,
-                              leftover_files, leftover_bytes / 1e6, catalog_bytes_written / 1e6, write_amplification_total,
-                              metadata_peak_bytes / 1e6, catalog_bytes_written_how
-                       FROM r WHERE {W} AND op = 'ingest_summary'""", ["write_amplification", "leftover_files", "catalog_bytes_written"])
-            sm.sort(key=lambda r_: ORDER.index(r_[0]) if r_[0] in ORDER else 99)
-            note("Live = files the table's current state names. Left over = objects still in the bucket that no reader "
-                 "needs (for the fixed scheme, one cycle of replaced files kept on purpose so a reader mid-query still "
-                 "finds them). Written / live counts object bytes only; 'with catalog' adds what the DuckLake catalog "
-                 "was made to write, which is where inlining pays.")
-            table(["Layout:policy", "Flushes", "Commit p50 ms", "Commit p99 ms", "Maintenance s", "Live files", "Left-over files",
-                   "MB written", "MB live", "MB left over", "Written / live", "Catalog MB written", "Written / live with catalog",
-                   "Metadata MB at end", "Metadata MB peak", "Total s"],
-                  [[r_[0], r_[1], _n(r_[2]), _n(r_[3]), _n(r_[4], 1), _n(r_[5]), _n(r_[11]), _n(r_[6], 2), _n(r_[7], 2), _n(r_[12], 2),
-                    _n(r_[8], 2) + "x" if r_[8] else "", _n(r_[13], 2), _n(r_[14], 2) + "x" if r_[14] else "", _n(r_[9], 3),
-                    _n(r_[15], 3), _n(r_[10], 1)] for r_ in sm])
-            how = sorted({r_[16] for r_ in sm if r_[16]})
-            if how:
-                note("Catalog MB written is " + " / ".join(how) + ".")
-            ph = q(f"""SELECT layout || ':' || policy, phase, n, wall_s, cpu_s, pg_cpu_s, net_in_bytes, net_out_bytes, net_loopback_bytes
-                       FROM r WHERE {W} AND op = 'phase_resources' AND policy IS NOT NULL""", ["pg_cpu_s", "phase"])
-            if ph:
-                h3("Where the time and compute went: commits, maintenance, queries")
-                ph.sort(key=lambda r_: (ORDER.index(r_[0]) if r_[0] in ORDER else 99, r_[1]))
-                table(["Layout:policy", "Phase", "Times", "Wall s", "Client CPU s", "Postgres CPU s", "Network in", "Network out", "Loopback"],
-                      [[a, b, c, _n(d, 2), _n(e, 2), _n(f, 2), _bytes(g), _bytes(h), _bytes(i)] for a, b, c, d, e, f, g, h, i in ph])
-            last = q(f"""SELECT layout || ':' || policy, probe, wall_s * 1000, http_requests FROM r
-                         WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL
-                         QUALIFY flush = max(flush) OVER (PARTITION BY layout, policy) ORDER BY 2, 1""", ["probe"])
-            h3("Query cost after the last flush")
-            table(["Query", "Layout:policy", "Wall ms", "Requests"],
-                  [[titles.get(b, b), a, _n(c), _n(d, 0)] for a, b, c, d in sorted(last, key=lambda r_: (r_[1], ORDER.index(r_[0]) if r_[0] in ORDER else 99))])
-            bad = q(f"SELECT layout || ':' || policy, count(*) FROM r WHERE {W} AND op = 'ingest_probe' AND correct = false GROUP BY 1", ["correct"])
-            for a, b in bad:
-                note(f"{a}: {b} history probe(s) returned the WRONG row count. Do not trust this policy's timings.", "warn")
-            for a, b in q(f"SELECT DISTINCT layout || ':' || policy, note FROM r WHERE {W} AND op = 'ingest_maint' AND note IS NOT NULL", ["note"]):
-                note(f"{a}: {b}.")
+        # One section per step: plans repeat a policy in several steps (other maintenance intervals, the VACUUM probe),
+        # and their rows must not be drawn as one series.
+        W_run = W
+        ing_steps = [r_[0] for r_ in q(f"""SELECT step FROM r WHERE {W} AND op IN ('ingest_probe', 'ingest_summary')
+                                           GROUP BY step ORDER BY min(ts)""", ["probe", "policy"])] or [None]
+        for sid in ing_steps:
+            W = W_run + (f" AND step = '{sid}'" if sid else "")
+            ing_title = "Ingest policies: never compact, compact on a schedule, or inline" + (f" (step {sid})" if len(ing_steps) > 1 else "")
+            rows = q(f"""SELECT layout || ':' || policy, probe, flush, wall_s * 1000, http_requests FROM r
+                         WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL ORDER BY 1, 2, 3""", ["probe", "policy"])
+            if rows:
+                h2(ing_title,
+                   "As small flushes keep arriving, what happens to query time, file count, metadata and bytes written under each policy?")
+                info = q(f"SELECT any_value(flush_minutes), any_value(compact_every), any_value(packets) FROM r WHERE {W} AND op = 'ingest_summary'", ["flush_minutes"])
+                if info and info[0][0]:
+                    note(f"One flush every {info[0][0]} min for {info[0][2]} packets. 'compact' rewrites and 'inline' flushes to files "
+                         f"every {info[0][1]} flushes. 'inline' keeps new rows in the DuckLake catalog database until then.")
+                cat_kind = q(f"SELECT DISTINCT catalog FROM r WHERE {W} AND op = 'ingest_summary' AND catalog IS NOT NULL", ["catalog"])
+                if cat_kind and cat_kind[0][0] == "file":
+                    note("The DuckLake catalog in this run was a local file, so inlined rows never crossed a network. "
+                         "Re-run with a Postgres catalog before judging inlining.", "warn")
+                pols = sorted({r_[0] for r_ in rows}, key=lambda k: ORDER.index(k) if k in ORDER else 99)
+                titles = {"history": "One channel, everything ingested so far", "recent_10min": "One channel, the last 10 minutes",
+                          "asof_all": "Latest value of every channel"}
+                charts([line_chart(f"{titles.get(pr, pr)}: query time as flushes accumulate",
+                                   {k: [(r_[2], r_[3]) for r_ in rows if r_[0] == k and r_[1] == pr] for k in pols},
+                                   "flushes so far", "ms", logy=True) for pr in ("history", "recent_10min", "asof_all")])
+                st = q(f"""SELECT layout || ':' || policy, flush, data_files, metadata_bytes, bytes_written FROM r
+                           WHERE {W} AND op = 'ingest_state' ORDER BY 1, 2""", ["data_files"])
+                charts([line_chart("Live data files", {k: [(r_[1], max(r_[2], 1)) for r_ in st if r_[0] == k] for k in pols},
+                                   "flushes so far", "files", logy=True),
+                        line_chart("Metadata or catalog size (layouts with none are not drawn)",
+                                   {k: [(r_[1], r_[3] / 1e6) for r_ in st if r_[0] == k and r_[3]] for k in pols},
+                                   "flushes so far", "MB", logy=True),
+                        line_chart("Bytes written to S3 so far", {k: [(r_[1], max(r_[4] or 0, 1) / 1e6) for r_ in st if r_[0] == k] for k in pols},
+                                   "flushes so far", "MB")])
+                # Runs before metadata_bytes_written existed charged only DuckLake for its catalog.
+                mw = ("metadata_bytes_written", "metadata_bytes_written_how") if "metadata_bytes_written" in have \
+                    else ("catalog_bytes_written", "catalog_bytes_written_how")
+                sm = q(f"""SELECT layout || ':' || policy, flushes, commit_p50_ms, commit_p99_ms, maint_total_s, final_data_files,
+                                  bytes_written / 1e6, final_data_bytes / 1e6, write_amplification, metadata_bytes / 1e6, total_s,
+                                  leftover_files, leftover_bytes / 1e6, {mw[0]} / 1e6, write_amplification_total,
+                                  metadata_peak_bytes / 1e6, {mw[1]}
+                           FROM r WHERE {W} AND op = 'ingest_summary'""", ["write_amplification", "leftover_files", "catalog_bytes_written"])
+                sm.sort(key=lambda r_: ORDER.index(r_[0]) if r_[0] in ORDER else 99)
+                note("Live = files the table's current state names. Left over = objects still in the bucket that no reader "
+                     "needs (for the fixed scheme, one cycle of replaced files kept on purpose so a reader mid-query still "
+                     "finds them). Written / live counts data-file bytes only; 'with metadata' adds what each layout "
+                     "had to write besides data: every index rewrite, every marker, every Iceberg metadata object, and for "
+                     "DuckLake what its catalog database wrote, which is where inlining pays."
+                     + ("" if mw[0] == "metadata_bytes_written" else " This run predates that: only DuckLake is charged here."))
+                if any(r_[16] and "WAL" in r_[16] for r_ in sm):
+                    note("DuckLake's figure is Postgres write-ahead log, and it is not like-for-like with the object bytes of the "
+                         "other layouts. WAL is counted for the whole server, so anything else writing to that Postgres during "
+                         "the policy is included, and it includes full-page images (after each checkpoint the first change "
+                         "to a page writes the whole 8 kB page), so it overstates the logical bytes, most of all on short runs. "
+                         "Read it as what the catalog host's disk had to absorb.", "warn")
+                table(["Layout:policy", "Flushes", "Commit p50 ms", "Commit p99 ms", "Maintenance s", "Live files", "Left-over files",
+                       "MB written", "MB live", "MB left over", "Written / live", "Metadata MB written", "Written / live with metadata",
+                       "Metadata MB at end", "Metadata MB peak", "Total s"],
+                      [[r_[0], r_[1], _n(r_[2]), _n(r_[3]), _n(r_[4], 1), _n(r_[5]), _n(r_[11]), _n(r_[6], 2), _n(r_[7], 2), _n(r_[12], 2),
+                        _n(r_[8], 2) + "x" if r_[8] else "", _n(r_[13], 2), _n(r_[14], 2) + "x" if r_[14] else "", _n(r_[9], 3),
+                        _n(r_[15], 3), _n(r_[10], 1)] for r_ in sm])
+                how = sorted({r_[16] for r_ in sm if r_[16]})
+                if how:
+                    table(["Layout:policy", "What 'Metadata MB written' counts"], [[r_[0], r_[16]] for r_ in sm if r_[16]])
+                ph = q(f"""SELECT layout || ':' || policy, phase, n, wall_s, cpu_s, pg_cpu_s, net_in_bytes, net_out_bytes, net_loopback_bytes
+                           FROM r WHERE {W} AND op = 'phase_resources' AND policy IS NOT NULL""", ["pg_cpu_s", "phase"])
+                if ph:
+                    h3("Where the time and compute went: commits, maintenance, queries")
+                    ph.sort(key=lambda r_: (ORDER.index(r_[0]) if r_[0] in ORDER else 99, r_[1]))
+                    table(["Layout:policy", "Phase", "Times", "Wall s", "Client CPU s", "Postgres CPU s", "Network in", "Network out", "Loopback"],
+                          [[a, b, c, _n(d, 2), _n(e, 2), _n(f, 2), _bytes(g), _bytes(h), _bytes(i)] for a, b, c, d, e, f, g, h, i in ph])
+                ins = q(f"""SELECT layout || ':' || policy, flush, stage, inlined_rows, inlined_rows_current, n_live_tup, n_dead_tup,
+                                   last_autovacuum, autovacuum_count, inlined_relation_bytes, inlined_relation_bytes_after_vacuum,
+                                   catalog_bytes, catalog_bytes_after_vacuum, vacuum_s
+                            FROM r WHERE {W} AND op = 'inline_state' AND inlined_rows IS NOT NULL ORDER BY ts""",
+                        ["inlined_rows", "stage", "vacuum_s"])
+                if ins:
+                    h3("Inlined rows inside Postgres: what flushing leaves behind")
+                    if any(r_[2] != "end of policy" and r_[10] is not None for r_ in ins):
+                        note("This step ran with vacuum_probe = true: the inlined tables were vacuumed after every flush and "
+                             "every cleanup. Its catalog sizes and timings are therefore not comparable with a step that "
+                             "leaves vacuuming to Postgres; it exists to show what vacuuming gives back.", "warn")
+                    note("After a flush the rows are in Parquet, yet the catalog does not shrink (limitation 20). This table "
+                         "says where the space is. Rows = count(*) of DuckLake's inlined-data tables ('current' = not yet "
+                         "ended by a flush). Live and dead tuples and the autovacuum time are Postgres's own statistics: "
+                         "estimates that lag by about a second. Where a size after VACUUM is shown, a manual plain VACUUM "
+                         "was run at that point: always at the end of the policy (after every other number was recorded), "
+                         "and at each stage only in steps with vacuum_probe = true, whose other numbers are then not "
+                         "comparable with an un-vacuumed step. Plain VACUUM frees space for reuse and returns it to the "
+                         "disk only from the end of a table; a smaller file needs VACUUM FULL, which locks the table.")
+                    table(["Layout:policy", "After flush", "Stage", "Rows", "Rows current", "Live tuples", "Dead tuples",
+                           "Last autovacuum", "Autovacuums", "Inlined tables", "after VACUUM", "Whole catalog", "after VACUUM", "VACUUM s"],
+                          [[a, b, c, _n(d, 0), _n(e, 0), _n(f, 0), _n(g, 0), (h_ or "never")[:19], _n(i, 0),
+                            _bytes(j), _bytes(k), _bytes(l), _bytes(m), _n(n, 2)] for a, b, c, d, e, f, g, h_, i, j, k, l, m, n in ins])
+                last = q(f"""SELECT layout || ':' || policy, probe, wall_s * 1000, http_requests FROM r
+                             WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL
+                             QUALIFY flush = max(flush) OVER (PARTITION BY layout, policy) ORDER BY 2, 1""", ["probe"])
+                h3("Query cost after the last flush")
+                table(["Query", "Layout:policy", "Wall ms", "Requests"],
+                      [[titles.get(b, b), a, _n(c), _n(d, 0)] for a, b, c, d in sorted(last, key=lambda r_: (r_[1], ORDER.index(r_[0]) if r_[0] in ORDER else 99))])
+                bad = q(f"SELECT layout || ':' || policy, count(*) FROM r WHERE {W} AND op = 'ingest_probe' AND correct = false GROUP BY 1", ["correct"])
+                for a, b in bad:
+                    note(f"{a}: {b} history probe(s) returned the WRONG row count. Do not trust this policy's timings.", "warn")
+                for a, b in q(f"SELECT DISTINCT layout || ':' || policy, note FROM r WHERE {W} AND op = 'ingest_maint' AND note IS NOT NULL", ["note"]):
+                    note(f"{a}: {b}.")
+        W = W_run
 
         # ---- catalog growth
         rows = q(f"""SELECT variant, layout, days, n_files, metadata_bytes, data_bytes, add_s, "group", period_days, chunk_minutes,
