@@ -43,7 +43,7 @@ def build(sc, variant_root, days, wanted=None, rollup_days=30):
     pkts = sorted({r["packet"] for r in d})
     first = {p: min(r["channel_id"] for r in d if r["packet"] == p) for p in pkts}
     start = min(f["min_scet_ms"] for f in days[0]["files"]) // 86_400_000 * 86_400_000
-    n = len(days)
+    n = span_days(days)
     end = start + n * 86_400_000
     hour = 3_600_000
     mid = start + (n * 24 // 2) * hour
@@ -80,6 +80,13 @@ def build(sc, variant_root, days, wanted=None, rollup_days=30):
             raise ValueError(f"unknown queries {sorted(unknown)}; have {[q.id for q in qs]}")
         qs = [q for q in qs if q.id in wanted]
     return qs
+
+
+def span_days(days):
+    """Whole days of data a variant holds (a manifest can cover several days when files span more than one)."""
+    lo = min(f["min_scet_ms"] for d in days for f in d["files"]) // 86_400_000
+    hi = max(f["max_scet_ms"] for d in days for f in d["files"]) // 86_400_000
+    return int(hi - lo + 1)
 
 
 def digest(rows):

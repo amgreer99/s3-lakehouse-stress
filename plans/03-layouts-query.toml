@@ -4,17 +4,32 @@
 name = "layouts-query"
 
 [[step]]
-id = "query.full"
-scenario = "layout.query"
+id = "query.strategies"
+scenario = "layout.query"     # who shares a file x how long a file spans, all over the same 30 days
 profile = "full"
-variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt", "1min_pkt"]
+variants = ["all_day", "pg10_day", "pkt_day", "ch_day", "pkt_week", "pkt_month", "ch_month"]
 repeats = 3
-hive_naive = true             # also run Hive without date/packet predicates on the cheap queries
+hive_naive = true             # also run Hive without path predicates on the cheap queries
+
+[[step]]
+id = "query.smallfiles"
+scenario = "layout.query"     # the same 3 days cut ever finer
+profile = "full"
+variants = ["day_pkt", "hour_pkt", "10min_pkt", "1min_pkt"]
+repeats = 3
+hive_naive = true
+
+[[step]]
+id = "query.full_history"
+scenario = "layout.query"     # the whole dataset in the settled layout: what scale alone does
+profile = "full"
+variants = ["base"]
+repeats = 3
 
 [[step]]
 id = "query.ops"
-scenario = "layout.query"     # the same queries with the client capped to the ops-sized profile
+scenario = "layout.query"     # a subset again with the client capped to the ops-sized profile
 profile = "ops"
-variants = ["base", "10min_pkt"]
+variants = ["pkt_day", "ch_day", "10min_pkt"]
 repeats = 3
 warm = false

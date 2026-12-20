@@ -1,4 +1,5 @@
-# Layer 3b: maintenance on private copies (deleted afterwards). Needs 02-layouts-build.toml to have run.
+# Layer 3b: one-off maintenance on private copies (deleted afterwards). Needs 02-layouts-build.toml to have run.
+# For compaction as data arrives, and inlining, see 05-ingest.toml.
 name = "maintenance"
 
 [[step]]

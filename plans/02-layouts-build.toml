@@ -1,48 +1,99 @@
-# Layers 2 and 3a, the writing half: stage the dataset, cut the small-file variants, build every layout.
-# Run this ONCE, from the VM. It needs the dataset (`s3stress generate`). What it builds is shared: any client can
-# then run 03-layouts-query.toml against it.
+# Layers 2 and 3a, the writing half: stage the dataset, re-cut it under each partitioning strategy and file size,
+# and build every layout over each. Run this ONCE, from the VM. It needs the dataset (`s3stress generate`).
+# What it builds is shared: any client can then run 03-layouts-query.toml against it.
 #
-# Scratch space, by arithmetic from ~0.38 GB a day: base = days x 0.38 GB (about 100 GB at 270 days); each small-file
-# variant is cut from only `days` days below, and small files compress a little worse.
-# File counts at 5,023 channels (172 packets): hour = 4,128 a day, 10 min = 24,768 a day, 1 min = 247,680 a day.
-# Building DuckLake and Iceberg metadata reads every file's footer once: expect hours for the 1-minute variant.
+# Two families of variants:
+#   strategies   the same 30 days cut by WHO shares a file (every channel, 10 packets, one packet, one channel) and by
+#                HOW LONG a file spans (day, week, month). `ch_day` is the shape of the existing TSDB.
+#   small files  the same 3 days, one packet per file, cut ever finer (day, hour, 10 min, 1 min).
+#
+# Sizes are arithmetic from ~0.38 GB and 172 packets / 5,023 channels a day, not measurements:
+#   base at 270 days ~100 GB; each 30-day strategy ~11 GB; file counts are in the comments below.
+# Building DuckLake and Iceberg metadata reads every file's footer once: expect hours for ch_day and 1min_pkt.
+# For a first pass, set layout.stage days to 30 and delete the 1min_pkt and ch_day steps (and their names below).
 name = "layouts-build"
 
 [[step]]
 scenario = "layout.stage"
-days = 270                    # the whole dataset; lower this for a first pass
+days = 270                    # the whole dataset
 
-# The sweep: the SAME 3 days cut five ways, so the curves against file count compare like with like.
+# ---- strategies: 30 days each
 [[step]]
-id = "variant.day"
-scenario = "layout.variant"   # the big-file end: one ~380 MB file a day holding every packet (172 times fewer files)
-variant = "day"
-by_packet = false
-days = 3
+id = "s.all_day"
+scenario = "layout.variant"   # every channel in one file a day: 30 files of ~380 MB
+variant = "all_day"
+group = "all"
+days = 30
 
 [[step]]
-id = "variant.day_pkt"
-scenario = "layout.variant"   # the accepted layout: one file per day and packet (516 files)
+id = "s.pg10_day"
+scenario = "layout.variant"   # 10 packets (~300 channels) a file: 18 files a day, 540 files
+variant = "pg10_day"
+group = "packets:10"
+days = 30
+
+[[step]]
+id = "s.pkt_day"
+scenario = "layout.variant"   # one packet a file a day (the layout the lakehouse work settled on): 5,160 files
+variant = "pkt_day"
+group = "packet"
+days = 30
+
+[[step]]
+id = "s.ch_day"
+scenario = "layout.variant"   # one channel a file a day (the existing TSDB's shape): 150,690 files of ~75 KB
+variant = "ch_day"
+group = "channel"
+days = 30
+
+[[step]]
+id = "s.pkt_week"
+scenario = "layout.variant"   # one packet a file a week: 860 files
+variant = "pkt_week"
+group = "packet"
+period_days = 7
+days = 30
+
+[[step]]
+id = "s.pkt_month"
+scenario = "layout.variant"   # one packet a file a month: 172 files of ~65 MB
+variant = "pkt_month"
+group = "packet"
+period_days = 30
+days = 30
+
+[[step]]
+id = "s.ch_month"
+scenario = "layout.variant"   # one channel a file a month: 5,023 files of ~2 MB
+variant = "ch_month"
+group = "channel"
+period_days = 30
+days = 30
+
+# ---- small files: the same 3 days, one packet per file
+[[step]]
+id = "f.day"
+scenario = "layout.variant"   # 516 files
 variant = "day_pkt"
 chunk_minutes = 1440
 days = 3
 
 [[step]]
-id = "variant.hour"
+id = "f.hour"
 scenario = "layout.variant"   # 12,384 files
 variant = "hour_pkt"
 chunk_minutes = 60
 days = 3
 
 [[step]]
-id = "variant.10min"
+id = "f.10min"
 scenario = "layout.variant"   # 74,304 files
 variant = "10min_pkt"
 chunk_minutes = 10
 days = 3
 
 [[step]]
-id = "variant.1min"
+id = "f.1min"
 scenario = "layout.variant"   # the small-file problem out of hand: 743,040 files
 variant = "1min_pkt"
 chunk_minutes = 1
@@ -50,4 +101,5 @@ days = 3
 
 [[step]]
 scenario = "layout.build"
-variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt", "1min_pkt"]
+variants = ["base", "all_day", "pg10_day", "pkt_day", "ch_day", "pkt_week", "pkt_month", "ch_month",
+            "day_pkt", "hour_pkt", "10min_pkt", "1min_pkt"]

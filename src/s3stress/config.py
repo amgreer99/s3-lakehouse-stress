@@ -51,12 +51,18 @@ class Config:
     profiles: dict
     limits: dict
     tools: dict
+    catalog: dict = dataclasses.field(default_factory=dict)
     client_label: str = "unlabelled"   # where this client runs ("vm", "laptop"); stamped on every result row
 
     def profile(self, name):
         if name not in self.profiles:
             raise ConfigError(f"profile {name!r} is not defined in {self.path}; have {sorted(self.profiles)}")
         return self.profiles[name]
+
+    @property
+    def ducklake_postgres(self):
+        """libpq connection string of the Postgres that holds DuckLake catalogs, or "" for a local DuckDB file."""
+        return str(self.catalog.get("ducklake_postgres", "")).strip()
 
     @property
     def dataset_name(self):
@@ -66,6 +72,9 @@ class Config:
 DEFAULT_LIMITS = dict(
     stop_error_rate=0.02,        # a load step whose error rate passes this ends the sweep it belongs to
     max_concurrency=256,         # hard cap on parallel S3 requests from this client
+    sample_interval_s=1.0,       # resource sampling period during every step
+    work_dir_min_free_gb=5,      # a step refuses to start with less free space than this in work_dir
+    scratch_budget_gb=0,         # space the operator allows under the scratch prefix; 0 = not told (S3 cannot report it)
     plateau_gain=0.05,           # ramp stops after two steps that each add less than this fraction of throughput
 )
 
@@ -108,5 +117,6 @@ def load(path=None):
         profiles=profiles,
         limits={**DEFAULT_LIMITS, **raw.get("limits", {})},
         tools=raw.get("tools", {}),
+        catalog=raw.get("catalog", {}),
         client_label=str(raw.get("client", {}).get("label", "unlabelled")),
     )

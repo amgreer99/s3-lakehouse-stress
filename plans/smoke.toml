@@ -73,12 +73,27 @@ by_packet = false
 days = 1
 
 [[step]]
+id = "variant.ch_day"
+scenario = "layout.variant"
+variant = "ch_day"
+group = "channel"
+days = 1
+
+[[step]]
+id = "variant.pg4_2d"
+scenario = "layout.variant"
+variant = "pg4_2d"
+group = "packets:4"
+period_days = 2
+days = 2
+
+[[step]]
 scenario = "layout.build"
-variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt"]
+variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt", "ch_day", "pg4_2d"]
 
 [[step]]
 scenario = "layout.query"
-variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt"]
+variants = ["base", "day", "day_pkt", "hour_pkt", "10min_pkt", "ch_day", "pg4_2d"]
 repeats = 2
 hive_naive = true
 
@@ -98,3 +113,45 @@ days = 1
 [[step]]
 scenario = "maint.commits"
 commits = 20
+
+[[step]]
+scenario = "maint.ingest"
+allow_local_catalog = true     # toy run: inlining is only judged with a Postgres catalog
+hours = 1
+flush_minutes = 2
+packets = 3
+compact_every = 10
+probe_every = 5
+
+[[step]]
+scenario = "layout.growth"
+variants = ["base", "ch_day", "pg4_2d"]
+
+[[step]]
+scenario = "layout.workers"
+variants = ["base"]
+workers = [1, 2]
+rounds = 1
+
+[[step]]
+id = "ingest.part"
+scenario = "maint.ingest"
+allow_local_catalog = true     # toy run: inlining is only judged with a Postgres catalog
+hours = 1
+flush_minutes = 2
+packets = 3
+compact_every = 10
+probe_every = 5
+policies = ["ducklake:inline_part"]
+
+[[step]]
+id = "ingest.vacuum"
+scenario = "maint.ingest"      # limitation 20: VACUUM the inlined tables after each flush and cleanup, and size them
+allow_local_catalog = true
+vacuum_probe = true
+hours = 1
+flush_minutes = 2
+packets = 3
+compact_every = 10
+probe_every = 5
+policies = ["ducklake:inline"]

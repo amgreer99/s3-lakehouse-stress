@@ -1,0 +1,41 @@
+# Optional cross-check of 01-raw with an independent tool: MinIO warp (https://github.com/minio/warp).
+# QUIET WINDOW, like 01-raw: this loads the storage hard. Needs [tools] warp = "/path/to/warp" in config.toml.
+# The wrapper always confines warp to <scratch prefix>/warp/... and never lets it clear the bucket.
+# Compare its MiB/s and latency with the same sizes and parallelism in the 01-raw report: if the two tools agree,
+# the numbers are the storage's; if warp is clearly faster at high parallelism, the built-in generator was the limit.
+name = "warp"
+
+[[step]]
+id = "warp.get.large"
+scenario = "raw.warp"         # download ceiling, large objects
+op = "get"
+obj_size = "64MiB"
+objects = 64
+concurrent = [1, 4, 16, 64]
+duration = "1m"
+
+[[step]]
+id = "warp.put.large"
+scenario = "raw.warp"         # upload ceiling, large objects
+op = "put"
+obj_size = "64MiB"
+concurrent = [1, 4, 16, 64]
+duration = "1m"
+
+[[step]]
+id = "warp.get.small"
+scenario = "raw.warp"         # request rate, small objects (the lakehouse's footer and row-group reads)
+op = "get"
+obj_size = "256KiB"
+objects = 5000
+concurrent = [8, 32, 128, 256]
+duration = "1m"
+
+[[step]]
+id = "warp.mixed"
+scenario = "raw.warp"         # 45 % GET, 30 % STAT, 15 % PUT, 10 % DELETE
+op = "mixed"
+obj_size = "1MiB"
+objects = 2500
+concurrent = [16, 64, 256]
+duration = "2m"

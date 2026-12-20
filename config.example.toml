@@ -30,6 +30,13 @@ start = "2026-01-01T00:00:00Z"
 days = 270                      # about 100 GB at about 1.1 bytes a row [arithmetic]; `generate --days N` overrides
 seed = 0
 
+[catalog]
+# Where DuckLake keeps its catalog. "" = a DuckDB file in work_dir: no network hop, one client process at a time,
+# and other clients get a published copy. A Postgres connection string makes it a shared catalog server, which is
+# what production would use and what inlining needs to be judged fairly. Put NO password here: use ~/.pgpass or
+# the PGPASSWORD environment variable. Example: "dbname=lakecat host=catalog.example.internal port=5432 user=lake"
+ducklake_postgres = ""
+
 [local]
 work_dir = "work"               # local catalogs, DuckDB spill space, staging. Put it on fast local disk
 results_dir = "results"
@@ -46,4 +53,11 @@ cpus = 8
 [limits]
 stop_error_rate = 0.02          # a load sweep stops once a step's error rate passes this
 max_concurrency = 256           # hard cap on parallel requests from this client
+sample_interval_s = 1.0         # how often CPU, memory, disk and network are sampled during every step
+work_dir_min_free_gb = 5        # a step refuses to start with less free local disk than this
+scratch_budget_gb = 2000        # space allowed under the scratch prefix: the bucket quota here is 2 TB. S3 cannot report
+                                # free space, so preflight checks the plans' need against this; 0 = unknown (preflight warns)
 plateau_gain = 0.05
+
+[tools]
+warp = ""                       # path to MinIO warp, for the optional raw.warp cross-check (plans/07-warp.toml)

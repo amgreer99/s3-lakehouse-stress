@@ -1,0 +1,49 @@
+# Layer 3c: ingest policies. Small flushes arrive; compare never compacting, compacting on a schedule, and DuckLake
+# inlining, under each layout. Needs 02-layouts-build.toml to have staged lake/base. Private copies, deleted afterwards.
+#
+# For a fair view of inlining set [catalog] ducklake_postgres in config.toml first: inlined rows live in the catalog
+# database, and a local-file catalog never crosses a network.
+#
+# Size, by arithmetic: 20 packets x 360 one-minute flushes = 7,200 small files per policy, about 21 M rows.
+# Raise `packets` to 172 for the full 5,023 channels (61,920 files per policy; expect a long run).
+name = "ingest"
+
+[[step]]
+id = "ingest.1min"
+scenario = "maint.ingest"
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 60            # compact (or flush inlined rows) once an hour
+probe_every = 30
+
+[[step]]
+id = "ingest.1min.compact10"
+scenario = "maint.ingest"     # the same stream, maintained six times as often: is frequent maintenance worth it?
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 10
+probe_every = 30
+policies = ["hive:compact", "index:compact", "ducklake:compact", "ducklake:inline"]
+
+[[step]]
+id = "ingest.1min.partitioned"
+scenario = "maint.ingest"     # inlining with the table partitioned by packet: the flush writes one file per packet
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 60
+probe_every = 30
+policies = ["ducklake:inline", "ducklake:inline_part"]
+
+[[step]]
+id = "ingest.1min.vacuum"
+scenario = "maint.ingest"     # limitation 20: does the catalog shrink after a flush once Postgres is vacuumed?
+vacuum_probe = true           # a manual VACUUM after each flush and each cleanup; compare its sizes with ingest.1min
+hours = 6
+flush_minutes = 1
+packets = 20
+compact_every = 60
+probe_every = 30
+policies = ["ducklake:inline"]

@@ -47,6 +47,7 @@ Edit `config.toml`:
 | `[s3.source]`, `[s3.scratch]` | Bucket names and a prefix each. Keep the default prefix `s3stress` unless it collides |
 | `profile` / `write_profile` | Names of AWS profiles, only if you use `~/.aws/credentials` instead of environment variables |
 | `[profiles.ops]` | Set `threads`, `memory_limit` and `cpus` to the size of the operational host (about half the VM) |
+| `[catalog] ducklake_postgres` | Leave `""` for a first pass. For the real comparison, a libpq string for a Postgres database the VM can reach (`dbname=... host=... user=...`), with the password in `~/.pgpass` or `PGPASSWORD`. Needed to judge inlining and the cost of a catalog server |
 | `[local] work_dir` | A directory on fast local disk with tens of GB free (catalog files, DuckDB spill space) |
 
 Credentials: either `export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...` in the shell that runs the tool, or
@@ -85,14 +86,39 @@ Run the plans in this order. Each `run` prints its run id; `--run-id <id>` resum
 
 ```bash
 s3stress run plans/01-raw.toml             # QUIET WINDOW. ~1.5 to 2 h. Loads the storage hard
-s3stress run plans/02-layouts-build.toml   # hours; dominated by the 1-minute variant (743,040 files)
+s3stress run plans/02-layouts-build.toml   # many hours; dominated by ch_day (150,690 files) and 1min_pkt (743,040)
 s3stress run plans/03-layouts-query.toml   # read only
 s3stress run plans/04-maintenance.toml     # private copies, cleaned up afterwards
-s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id>
+s3stress run plans/05-ingest.toml          # compaction against inlining; set [catalog] ducklake_postgres first
+s3stress run plans/06-scaling.toml         # catalog growth per strategy; 1 to 16 query workers (read only after growth)
+s3stress report <raw id> ; s3stress report <query id> ; s3stress report <maintenance id> ; s3stress report <ingest id> ; s3stress report <scaling id>
 ```
 
 A shorter first pass that still shows every curve: in `02-layouts-build.toml` set `layout.stage` days to 30 and
-delete the `variant.1min` step (and `1min_pkt` from the variant lists in 02, 03 and 04).
+delete the `f.1min` and `s.ch_day` steps (and `1min_pkt` and `ch_day` from the variant lists in 02, 03 and 04).
+
+The Postgres catalog: a database on any server the VM can reach is enough (`createdb lakecat`). Each variant's
+catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. Every
+step records what Postgres reports about itself (WAL written, commits, rows), wherever it runs. For statement time
+too, install `pg_stat_statements` (`shared_preload_libraries = 'pg_stat_statements'` in postgresql.conf, restart,
+then `CREATE EXTENSION pg_stat_statements;` in the database). If Postgres runs on the VM itself, its CPU seconds
+and memory are recorded as well (the harness finds the processes by name), which makes the VM the simpler place
+to run it for sizing. Keep other work off that Postgres during a run: WAL is counted for the whole server.
+`05-ingest.toml` skips the inlining policies without a Postgres catalog and says so in the report.
+
+Space: ask the storage operator how much the scratch prefix may hold and set `[limits] scratch_budget_gb`.
+`s3stress preflight` then checks the plans' need against it; without it preflight prints the estimate and says it
+could not check. Each step also refuses to start with less than `[limits] work_dir_min_free_gb` of local disk.
+
+An independent record of the VM (optional): `scripts/pcp_record.sh start` before the plans and `stop` after
+records CPU, memory, disk, network and per-process figures with Performance Co-Pilot, which ships with RHEL 9. The
+script is untested by its author; check its commands on the VM first.
+
+A second opinion on raw S3 (optional, quiet window): install MinIO warp, set `[tools] warp`, and run
+`plans/07-warp.toml`. Only ever run warp through that plan.
+
+Resource use: every step is sampled once a second (`[limits] sample_interval_s`). Keep other work off the VM
+during a run, because host-wide CPU, network and disk counters include everything on the machine.
 
 While it runs: `s3stress status <run id>` shows each step; `results/<run id>/run.log` is the live log.
 
@@ -129,16 +155,25 @@ ratio. That ratio per layout is the evidence for whether a catalog matters more 
 from the storage. `plans/01-raw.toml` can also be run from the laptop to compare link ceilings (it writes
 short-lived objects and loads the storage, so the quiet-window rule applies).
 
-Do not run `02-layouts-build.toml` or `04-maintenance.toml` from the laptop: they move a lot of data through the
+Do not run `02-layouts-build.toml`, `04-maintenance.toml` or `05-ingest.toml` from the laptop: they move a lot of data through the
 client.
 
 ## 6. Cleanup
 
 ```bash
-s3stress cleanup --run-id <id>             # shows what would go; add --yes to delete one run's leftovers
+s3stress cleanup --tmp --run-id <id>       # after a crash or kill: that run's private copies, warp prefixes, catalogs
+s3stress cleanup --tmp                     # every run's leftovers, plus unfinished multipart uploads
+s3stress cleanup --run-id <id>             # one run's own objects and private copies; add --yes to delete
 s3stress cleanup --lake                    # the staged dataset copy, variants and layouts
 s3stress cleanup --all --yes               # everything under the scratch prefix
 ```
+
+`--tmp` and `--run-id` leave alone anything that was active in the last 6 hours, so they cannot pull the files out
+from under a run that is still going on this machine or the other one. `--older-than 2h` changes the threshold and
+`--older-than 0` turns it off: use that only with `--run-id`, for a run you know is dead. Each private copy records
+the run that made it (`_owner.json`, and a comment on its Postgres schema), so `--run-id a` never matches run
+`a-2`. Leftovers with no owner record are removed only by an unscoped `--tmp`. The output lists what was left
+alone and why.
 
 `cleanup` only ever touches the scratch prefix. The dataset in the source bucket is never deleted by this tool;
 remove `s3://<source bucket>/<prefix>/datasets/<name>/` by hand when it is no longer wanted.

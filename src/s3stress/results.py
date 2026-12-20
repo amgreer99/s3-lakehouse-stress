@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import socket
+import threading
 
 import psutil
 
@@ -29,6 +30,7 @@ class Run:
         self.log_path = os.path.join(self.dir, "run.log")
         self.state = self._load_state()
         self.ctx = {}
+        self._lock = threading.Lock()     # the resource sampler writes rows from its own thread
 
     def _load_state(self):
         if os.path.exists(self.state_path):
@@ -52,7 +54,7 @@ class Run:
         """Write one measurement row. Context set by the runner (step, scenario, profile) is added to every row."""
         rec = dict(run_id=self.run_id, ts=now(), **self.ctx)
         rec.update(fields)
-        with open(self.records_path, "a") as f:
+        with self._lock, open(self.records_path, "a") as f:
             f.write(json.dumps(rec, default=str) + "\n")
         return rec
 

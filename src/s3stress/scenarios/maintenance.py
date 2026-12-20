@@ -28,6 +28,7 @@ def _clone(run, sc, src_variant, tmp, days):
     meta = lake.variant_meta(sc, src_variant)
     src_root, root = lake.vroot(sc, src_variant), lake.vroot(sc, tmp)
     sc.delete_prefix(root + "/")
+    lake.claim(sc, root)
     sc.put(f"{root}/_variant.json", json.dumps(dict(meta, variant=tmp)))
     sc.cl.copy({"Bucket": sc.bucket, "Key": f"{src_root}/dictionary.parquet"}, sc.bucket, sc.check(f"{root}/dictionary.parquet"))
     t0 = time.perf_counter()
@@ -44,6 +45,19 @@ def _clone(run, sc, src_variant, tmp, days):
     dt = time.perf_counter() - t0
     run.record(op="clone", variant=src_variant, n_files=n, duration_s=dt, ops_per_s=n / dt if dt else 0.0)
     return root
+
+
+def _drop_catalogs(cfg, tmp, layout):
+    """Remove a private variant's local catalog files (and its Postgres schema, when DuckLake uses Postgres)."""
+    import os
+    try:
+        if layout == "ducklake":
+            lake.ducklake_drop(cfg, tmp)
+    except Exception:
+        pass
+    path = os.path.join(cfg.work_dir, "catalogs", tmp + "-iceberg.db")
+    if os.path.exists(path):
+        os.remove(path)
 
 
 def _storage(sc, root):
@@ -81,20 +95,22 @@ class _Watcher(threading.Thread):
 
 
 def _groups(files):
+    """Small files grouped by the directory they sit in (one day of one packet, channel or packet group)."""
     g = {}
     for f in files:
-        g.setdefault((f["date"], f["pkt"]), []).append(f)
+        g.setdefault(f["key"].rsplit("/", 1)[0], []).append(f)
     return g
 
 
-def _merge_group(con, sc, root, date, pkt, files):
-    """Rewrite one day-and-packet's small files as a single sorted file. Returns its key and statistics."""
-    key = f"{root}/telemetry/date={date}/pkt={pkt}/compacted-0000.parquet"
+def _merge_group(con, sc, directory, files, name="compacted-0000.parquet"):
+    """Rewrite one directory's small files as a single sorted file. Returns its key and statistics."""
+    key = f"{directory}/{name}"
     srcs = ", ".join(f"'s3://{sc.bucket}/{f['key']}'" for f in files)
     con.execute(f"""COPY (SELECT {lake.COLUMNS} FROM read_parquet([{srcs}]) ORDER BY channel_id, scet)
                     TO 's3://{sc.bucket}/{sc.check(key)}'
                     (FORMAT parquet, COMPRESSION zstd, PARQUET_VERSION v2, ROW_GROUP_SIZE {ds.ROW_GROUP})""")
-    return dict(key=key, pkt=pkt, date=date, bytes=sc.cl.head_object(Bucket=sc.bucket, Key=key)["ContentLength"],
+    return dict(key=key, pkt=files[0].get("pkt"), gid=files[0].get("gid", files[0].get("pkt")), date=files[0]["date"],
+                bytes=sc.cl.head_object(Bucket=sc.bucket, Key=key)["ContentLength"],
                 rows=sum(f["rows"] for f in files), min_channel=min(f["min_channel"] for f in files),
                 max_channel=max(f["max_channel"] for f in files), min_scet_ms=min(f["min_scet_ms"] for f in files),
                 max_scet_ms=max(f["max_scet_ms"] for f in files))
@@ -151,7 +167,7 @@ def compact(run, p):
                     run.record(op="query", phase="before", query=q.id, **common, result_rows=len(rows),
                                result_digest=queries.digest(rows), **m)
                 wcur = con.cursor()
-                watch = lambda: wcur.execute(wq.sql("lake.telemetry", wq.where)).fetchone()[0]   # noqa: E731
+                watch = lambda: wcur.execute(wq.sql("lake.telemetry", wq.where)).fetchall()[0][0]   # noqa: E731
             else:
                 wr = lake.Reader(cfg, tmp, layout, profile=prof)
                 wr.open()
@@ -161,7 +177,7 @@ def compact(run, p):
 
                     def watch():
                         loc = cat.load_table("lake.telemetry").metadata_location
-                        return wr.con.execute(wq.sql(f"iceberg_scan('{loc}')", wq.where)).fetchone()[0]
+                        return wr.con.execute(wq.sql(f"iceberg_scan('{loc}')", wq.where)).fetchall()[0][0]
                 else:
                     watch = lambda: wr.run(wq)[0][0][0]                                          # noqa: E731
                 con = duck.connect(cfg, profile=prof)
@@ -173,8 +189,8 @@ def compact(run, p):
             try:
                 if layout in ("hive", "index"):
                     new = []
-                    for (date, pkt), fs in sorted(_groups(files).items()):
-                        new.append(_merge_group(con, sc, root, date, pkt, fs))
+                    for directory, fs in sorted(_groups(files).items()):
+                        new.append(_merge_group(con, sc, directory, fs))
                         if layout == "hive":            # no catalog: nothing can make the swap atomic
                             sc.delete_keys([f["key"] for f in fs])
                     if layout == "index":               # one PUT of the new index is the commit; then delete
@@ -187,15 +203,17 @@ def compact(run, p):
                         _write_days(sc, root, new)
                     note = "rewrite with DuckDB, one file per day and packet"
                 elif layout == "ducklake":
-                    con.execute("CALL ducklake_merge_adjacent_files('lake', 'telemetry')")
+                    lake.ducklake_maintain(con, cfg, sc, tmp, "merge")
                     peak = _storage(sc, root)
                     note = "ducklake_merge_adjacent_files on this table only (files merge up to the target file size)"
                 elif layout == "iceberg":
-                    from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual, LessThan
-                    for (date, pkt), fs in sorted(_groups(files).items()):
+                    from pyiceberg.expressions import And, GreaterThanOrEqual, LessThan, LessThanOrEqual
+                    for _, fs in sorted(_groups(files).items()):
                         d0 = min(f["min_scet_ms"] for f in fs) // 86_400_000 * 86_400_000
                         iso = lambda ms: time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(ms / 1000))   # noqa: E731
-                        flt = And(EqualTo("packet", pkt), GreaterThanOrEqual("scet", iso(d0)), LessThan("scet", iso(d0 + 86_400_000)))
+                        lo, hi = min(f["min_channel"] for f in fs), max(f["max_channel"] for f in fs)
+                        flt = And(GreaterThanOrEqual("channel_id", lo), LessThanOrEqual("channel_id", hi),
+                                  GreaterThanOrEqual("scet", iso(d0)), LessThan("scet", iso(d0 + 86_400_000)))
                         part = tbl.scan(row_filter=flt).to_arrow().sort_by([("channel_id", "ascending"), ("scet", "ascending")])
                         tbl.overwrite(part, overwrite_filter=flt)
                     sc.put(f"{root}/_iceberg/latest.json", json.dumps(dict(metadata_location=tbl.metadata_location)))
@@ -212,8 +230,8 @@ def compact(run, p):
                 run.record(op="storage", phase="peak", **common, **peak)
             t0 = time.perf_counter()
             if layout == "ducklake":
-                con.execute("CALL ducklake_expire_snapshots('lake', older_than => now())")
-                con.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
+                lake.ducklake_maintain(con, cfg, sc, tmp, "expire")
+                lake.ducklake_maintain(con, cfg, sc, tmp, "cleanup")
             elif layout == "iceberg":
                 try:
                     import datetime as dt_
@@ -243,6 +261,7 @@ def compact(run, p):
         finally:
             if not p.get("keep"):
                 sc.delete_prefix(lake.vroot(sc, tmp) + "/")
+            _drop_catalogs(cfg, tmp, layout)
 
 
 @scenario("maint.commits", "Many small commits in a row under each layout: commit time and metadata growth")
@@ -262,6 +281,7 @@ def commits(run, p):
         common = dict(layout=layout, commits=n)
         try:
             sc.delete_prefix(root + "/")
+            lake.claim(sc, root)
             sc.put(f"{root}/_variant.json", json.dumps(dict(variant=tmp, chunk_minutes=1, by_packet=True)))
             first = seed.slice(0, rows_per)
             f0 = dict(key=f"{root}/telemetry/date={base_files[0]['date']}/pkt={base_files[0]['pkt']}/part-00000.parquet",
@@ -311,14 +331,13 @@ def commits(run, p):
                     run.record(op="commit_window", **common, commit_index=i, **percentiles(window))
             if layout == "iceberg":
                 sc.put(f"{root}/_iceberg/latest.json", json.dumps(dict(metadata_location=tbl.metadata_location)))
-            if con is not None:
-                con.execute("DETACH lake")
-                con.close()
             st = _storage(sc, root)
             meta_bytes = st["bytes"] - st["data_bytes"]
             import os
-            if layout == "ducklake":
-                meta_bytes = os.path.getsize(lake.ducklake_path(cfg, tmp))
+            if con is not None:
+                meta_bytes = lake.ducklake_bytes(con, cfg, tmp)
+                con.execute("DETACH lake")
+                con.close()
             r = lake.Reader(cfg, tmp, layout, profile=p["_profile"])
             o = r.open()
             q = queries.Query("count", "count", "count(*)")
@@ -335,7 +354,4 @@ def commits(run, p):
         finally:
             if not p.get("keep"):
                 sc.delete_prefix(root + "/")
-            for path in (lake.ducklake_path(cfg, tmp), lake.ducklake_path(cfg, tmp) + ".wal",
-                         os.path.join(cfg.work_dir, "catalogs", tmp + "-iceberg.db")):
-                if os.path.exists(path):
-                    os.remove(path)
+            _drop_catalogs(cfg, tmp, layout)
