@@ -15,12 +15,15 @@ The four layouts are four ways of finding the SAME data files. Nothing is rewrit
 between them is the cost of metadata and planning, not of the data.
 
   hive      no catalog. Readers list the bucket; the client must add date/pkt predicates to prune.
+  scheme    no catalog, no index, no listing. The naming rule is fixed and known to readers and writers, so a
+            reader computes the exact object keys for a query (see scheme_keys). Nothing is built for it.
   index     no catalog. Readers fetch one small Parquet file listing every data file with min/max statistics.
   ducklake  a SQL catalog (a DuckDB file here) holding the file list and statistics.
   iceberg   metadata files in the bucket (manifest list + manifests), found through a pointer.
 
 This area is shared by every run and every client, so a laptop can query what the VM built.
 """
+import calendar
 import concurrent.futures as cf
 import io
 import json
@@ -38,6 +41,8 @@ from . import s3 as s3mod
 
 CTX = mp.get_context("spawn")
 LAYOUTS = ("hive", "index", "ducklake", "iceberg")
+# "scheme" needs nothing built: writers and readers share the naming rule, so a reader computes exact object keys.
+READ_LAYOUTS = LAYOUTS + ("scheme",)
 COLUMNS = "channel_id, packet, scet, ert, dn, eu"
 
 
@@ -367,6 +372,29 @@ def attach_ducklake(con, cfg, sc, variant, read_only=False, inline_rows=0):
                 pass              # option names move between DuckLake versions; a missing one is not fatal
 
 
+DUCKLAKE_MAINTENANCE = {
+    "merge": "CALL ducklake_merge_adjacent_files('lake', 'telemetry')",
+    "expire": "CALL ducklake_expire_snapshots('lake', older_than => now())",
+    "cleanup": "CALL ducklake_cleanup_old_files('lake', cleanup_all => true)",
+    "flush": "CALL ducklake_flush_inlined_data('lake')",
+}
+
+
+def ducklake_maintain(con, variant, what):
+    """Run one DuckLake maintenance call, on a private variant only.
+
+    DuckLake treats files registered with ducklake_add_data_files as its own: after a merge, expiring snapshots and
+    cleaning up DELETES the original files, wherever they live (measured: 6 of 6 registered files outside the data
+    path were removed). The shared variants' files are also read by the Hive, index, scheme and Iceberg layouts, so
+    maintenance on a catalog over a shared variant would destroy them for every layout. Private variants are the
+    `tmp-...` copies a scenario makes for itself.
+    """
+    if not variant.startswith("tmp-"):
+        raise s3mod.GuardError(f"refusing DuckLake {what} on shared variant {variant!r}: it can delete data files the "
+                               f"other layouts read. Maintenance runs only on a scenario's private tmp- copy.")
+    con.execute(DUCKLAKE_MAINTENANCE[what])
+
+
 def index_bytes(sc, files):
     """The sidecar index: one row per data file with the statistics a reader needs to skip it."""
     tbl = pa.table(dict(
@@ -446,6 +474,51 @@ def build_layout(run, variant, layout, batch=2000):
 
 # ---------------------------------------------------------------- reading the layouts
 
+def scheme_keys(root, meta, dates, ids, pkt_of, q):
+    """Exact object keys for query q under a variant's naming rule, with no LIST and no lookup.
+
+    What the reader is assumed to know, all of it fixed when the lake is designed:
+      the naming rule (this function), the variant's cut (meta: who shares a file, days per file, minutes per file),
+      the dates that hold data (`dates`: the first day of every file period), the ids that exist (`ids`: packets,
+      packet groups or channels) and, for per-channel files that span several days, each channel's packet (`pkt_of`).
+    Returns None when the query has no time range to compute from.
+    """
+    if q.t0_ms is None:
+        return None
+    back = (meta["period_days"] - 1) * 86_400
+    d0 = time.strftime("%Y-%m-%d", time.gmtime(q.t0_ms / 1000 - back))
+    d1 = time.strftime("%Y-%m-%d", time.gmtime((q.t1_ms - 1) / 1000))
+    key, chunk = meta["group_key"], int(meta["chunk_minutes"])
+    if key == "pkt" and q.packets:
+        want = sorted(q.packets)
+    elif key == "ch" and q.channels:
+        want = sorted(q.channels)
+    elif key == "pg" and q.packets:
+        want = sorted({meta["groups"][str(p)] for p in q.packets})
+    else:
+        want = [None] if key is None else list(ids)
+    out = []
+    for d in dates:
+        if not d0 <= d <= d1:
+            continue
+        if chunk < 1440:                                    # several files a day, numbered by time of day
+            day0 = calendar.timegm(time.strptime(d, "%Y-%m-%d")) * 1000
+            lo = max(0, (q.t0_ms - day0) // (chunk * 60_000))
+            hi = min(1440 // chunk - 1, (q.t1_ms - 1 - day0) // (chunk * 60_000))
+            names = [f"part-{ck:04d}.parquet" for ck in range(int(lo), int(hi) + 1)]
+        else:
+            names = None
+        for i in want:
+            folder = f"{root}/telemetry/date={d}" + ("" if key is None else f"/{key}={i}")
+            if names is not None:
+                out += [f"{folder}/{n}" for n in names]
+            elif key == "ch" and meta["period_days"] > 1:    # written one packet at a time, so the packet is in the name
+                out.append(f"{folder}/part-{pkt_of[i]:04d}-0.parquet")
+            else:
+                out.append(f"{folder}/part-0000.parquet")
+    return out
+
+
 def hive_predicate(meta, q):
     """Path predicates for a query under a variant's partitioning. A file's date is the first day it covers."""
     parts = []
@@ -475,16 +548,22 @@ class Reader:
         self.con = None
         self.src = None
         self._dates = None
+        self._scheme = None
+        if layout == "scheme":            # the fixed facts a scheme reader is built with; loaded before any timing
+            days = variant_days(self.sc, variant)
+            fs = [f for d in days for f in d["files"]]
+            self._scheme = (sorted(d["date"] for d in days), sorted({f["gid"] for f in fs if f.get("gid") is not None}),
+                            {f["gid"]: f["pkt"] for f in fs if f.get("pkt") is not None})
 
     def open(self):
         """Connect and do whatever a fresh client must do before its first query. Returns seconds and requests."""
         t0 = time.perf_counter()
-        ext = {"hive": ("httpfs",), "index": ("httpfs",), "ducklake": ("httpfs", "ducklake"),
+        ext = {"hive": ("httpfs",), "index": ("httpfs",), "scheme": ("httpfs",), "ducklake": ("httpfs", "ducklake"),
                "iceberg": ("httpfs", "avro", "iceberg")}[self.layout]
         self.con = duck.connect(self.cfg, profile=self.profile, extensions=ext, cold=self.cold)
         duck.http_reset(self.con)
         extra = {}
-        if self.layout in ("hive", "index"):
+        if self.layout in ("hive", "index", "scheme"):
             self.src = f"read_parquet('{data_glob(self.sc, self.variant, self.meta)}', hive_partitioning = true)"
         elif self.layout == "ducklake":
             local = ducklake_path(self.cfg, self.variant)
@@ -542,6 +621,16 @@ class Reader:
     def run(self, q, naive=False, direct=False):
         """Run query q. Returns (rows, measurements)."""
         where = list(q.where)
+        if self.layout == "scheme":
+            keys = scheme_keys(self.root, self.meta, *self._scheme, q)
+            if keys is None:
+                raise ValueError(f"{q.id} has no time range to compute keys from")
+            if not keys:
+                return [], dict(wall_s=0.0, files_selected=0)
+            rows, m = duck.timed(self.con, q.sql("read_parquet([" + ", ".join(f"'s3://{self.sc.bucket}/{k}'" for k in keys)
+                                                 + "])", where))
+            m["files_selected"] = len(keys)
+            return rows, m
         if direct:
             src = self.direct_source(q)
             if src is None:

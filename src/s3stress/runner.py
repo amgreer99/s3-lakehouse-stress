@@ -1,11 +1,13 @@
 """Runs a plan: an ordered list of steps, each one scenario with parameters. Finished steps are skipped on restart."""
 import os
+import shutil
 import time
 import tomllib
 import traceback
 
 import psutil
 
+from .pgstats import PgStats
 from .resources import Sampler
 from .results import Run, collect, host_info, now
 from .scenarios import load_all
@@ -48,6 +50,8 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
     run.log(f"run {run_id}: plan {name}, client {cfg.client_label}, {len(plan.get('step', []))} steps")
     all_affinity = psutil.Process().cpu_affinity() if hasattr(psutil.Process(), "cpu_affinity") else None
     failed = 0
+    pg = PgStats(cfg)
+    min_free = float(cfg.limits.get("work_dir_min_free_gb", 5))
     for step in plan.get("step", []):
         sid, scen = step["id"], step["scenario"]
         if only and sid not in only:
@@ -68,7 +72,12 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
         t0 = time.time()
         interval = float(step.get("sample_interval_s", cfg.limits.get("sample_interval_s", 1.0)))
         sampler = Sampler(interval, on_sample=lambda s: run.record(op="resource_sample", **s), work_dir=cfg.work_dir)
+        pg0 = pg.snapshot()
         try:
+            free = shutil.disk_usage(cfg.work_dir).free / 2**30
+            if free < min_free:
+                raise RuntimeError(f"only {free:.1f} GiB free in {cfg.work_dir}; this step needs room for DuckDB spill, "
+                                   f"catalog files and results ([limits] work_dir_min_free_gb = {min_free:g})")
             with sampler:
                 reg[scen](run, {**step, "_profile": prof})
             run.set_step(sid, status="done", finished=now(), seconds=round(time.time() - t0, 1))
@@ -84,11 +93,13 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
                 break
         finally:
             try:                  # what the step cost this machine, whether it finished or not
-                run.record(op="step_resources", status=run.step_status(sid), **sampler.summary())
+                run.record(op="step_resources", status=run.step_status(sid), **sampler.summary(),
+                           **PgStats.delta(pg0, pg.snapshot()))
             except Exception as e:
                 run.log(f"step {sid}: could not summarise resource use: {e}")
             if all_affinity is not None:
                 psutil.Process().cpu_affinity(all_affinity)
+    pg.close()
     collect(run.dir)
     run.log(f"run {run_id}: finished, {failed} step(s) failed. Results in {run.dir}")
     return run, failed

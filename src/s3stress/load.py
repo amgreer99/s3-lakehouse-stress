@@ -17,6 +17,7 @@ import numpy as np
 import psutil
 
 from . import s3 as s3mod
+from .resources import host_cpu, host_cpu_pct, net_bytes
 from .results import percentiles
 
 CTX = mp.get_context("spawn")       # the same start method on Linux and macOS
@@ -125,12 +126,15 @@ def run_load(cfg, spec, concurrency, duration_s, max_procs=None):
     per = [concurrency // procs + (1 if i < concurrency % procs else 0) for i in range(procs)]
     t_start = time.time() + 1.5 + 0.2 * procs                     # let every process build its client first
     t_end = t_start + duration_s
-    psutil.cpu_percent(None)
-    net0 = psutil.net_io_counters()
     with CTX.Pool(procs) as pool:
-        parts = pool.map(_worker, [(cfg, spec, w, per[w], t_start, t_end) for w in range(procs)])
-    cpu = psutil.cpu_percent(None)
-    net1 = psutil.net_io_counters()
+        job = pool.map_async(_worker, [(cfg, spec, w, per[w], t_start, t_end) for w in range(procs)])
+        # Read the machine's counters at the load's own start and end, not around worker start-up and tear-down,
+        # so client CPU is not diluted by the idle seconds either side.
+        time.sleep(max(0.0, t_start - time.time()))
+        cpu0, net0 = host_cpu(), net_bytes()
+        time.sleep(max(0.0, t_end - time.time()))
+        cpu, net1 = host_cpu_pct(cpu0, host_cpu()), net_bytes()
+        parts = job.get()
     lat = np.concatenate([p["lat"] for p in parts]) if parts else np.array([])
     ttfb = np.concatenate([p["ttfb"] for p in parts]) if parts else np.array([])
     errors = {}
@@ -150,8 +154,7 @@ def run_load(cfg, spec, concurrency, duration_s, max_procs=None):
              errors=errors or None, ops=ops or None,
              ops_per_s=n_ok / duration_s, mib_per_s=nbytes / 2**20 / duration_s, bytes=nbytes,
              client_cpu_pct=float(cpu), client_limited=bool(cpu >= 85.0),
-             nic_mib_per_s=((net1.bytes_sent - net0.bytes_sent) + (net1.bytes_recv - net0.bytes_recv)) / 2**20
-             / max(duration_s, 1e-9),
+             nic_mib_per_s=((net1[1] - net0[1]) + (net1[0] - net0[0])) / 2**20 / max(duration_s, 1e-9),
              **percentiles(lat))
     if len(ttfb):
         s["ttfb_p50_ms"] = float(np.percentile(ttfb, 50) * 1000)

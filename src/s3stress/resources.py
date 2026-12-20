@@ -12,7 +12,19 @@ invisible from here; its size is still recorded with the catalog.
 
 Sampling is a thread that wakes every `interval` seconds. Peaks between two samples are missed; CPU seconds, bytes
 and I/O counters are cumulative, so their totals are exact whatever the interval.
+
+Host CPU is always computed here from differences of psutil.cpu_times(), never from psutil.cpu_percent(None):
+that call measures "since the previous call", which is shared between callers on older psutil versions and tied to
+the calling thread on newer ones, so two users of it can silently shorten each other's window.
+
+Network counters leave the loopback interface out, so traffic to a Postgres on the same machine is not mistaken for
+traffic to the storage. Loopback bytes are reported separately.
+
+Phases: a scenario can name what it is doing (`with phase("commit"):`). Samples carry the phase that was current,
+and a PhaseMeter totals wall time, CPU seconds, Postgres CPU seconds and network bytes per phase from counter
+differences, which stays exact for phases far shorter than the sampling interval.
 """
+import contextlib
 import os
 import threading
 import time
@@ -20,6 +32,39 @@ import time
 import psutil
 
 PG_NAMES = ("postgres", "postmaster")
+
+
+_PHASE = [""]                     # what the running scenario says it is doing; read by every Sampler
+
+
+def current_phase():
+    return _PHASE[0]
+
+
+def host_cpu():
+    """(busy seconds, total seconds) of every core since boot. Idle and iowait are not busy."""
+    t = psutil.cpu_times()
+    idle = t.idle + getattr(t, "iowait", 0.0)
+    total = sum(t) - getattr(t, "guest", 0.0) - getattr(t, "guest_nice", 0.0)     # guest time is already in user
+    return total - idle, total
+
+
+def host_cpu_pct(a, b):
+    """Percent of all cores busy between two host_cpu() readings."""
+    dt = b[1] - a[1]
+    return 100.0 * (b[0] - a[0]) / dt if dt > 0 else 0.0
+
+
+def net_bytes():
+    """(received, sent, loopback received + sent). The first two leave loopback interfaces out."""
+    rx = tx = lo = 0
+    for name, c in psutil.net_io_counters(pernic=True).items():
+        if name == "lo" or name.lower().startswith(("lo0", "loopback")):
+            lo += c.bytes_recv + c.bytes_sent
+        else:
+            rx += c.bytes_recv
+            tx += c.bytes_sent
+    return rx, tx, lo
 
 
 def _tree(proc):
@@ -80,7 +125,6 @@ class Sampler:
         self._last_children = {}
         self.samples = 0
         self.peak = dict(rss=0, host_mem=0, host_cpu=0.0, tree_cpu=0.0, pg_rss=0, procs=0, work=0)
-        self._host_cpu_sum = 0.0
 
     # -- counters
     def _tree_cpu(self):
@@ -103,19 +147,18 @@ class Sampler:
 
     def _counters(self):
         cpu, rss, n = self._tree_cpu()
-        net = psutil.net_io_counters()
+        rx, tx, lo = net_bytes()
         try:
             disk = psutil.disk_io_counters()
         except Exception:
             disk = None
         pg_cpu, pg_rss = _cpu_rss(_pg_procs()) if self.track_pg else (0.0, 0)
-        return dict(t=time.perf_counter(), cpu=cpu, rss=rss, procs=n, net_in=net.bytes_recv, net_out=net.bytes_sent,
+        return dict(t=time.perf_counter(), cpu=cpu, rss=rss, procs=n, net_in=rx, net_out=tx, net_lo=lo, host=host_cpu(),
                     disk_r=disk.read_bytes if disk else 0, disk_w=disk.write_bytes if disk else 0,
                     pg_cpu=pg_cpu, pg_rss=pg_rss, host_mem=psutil.virtual_memory().used)
 
     # -- lifecycle
     def __enter__(self):
-        psutil.cpu_percent(None)
         self.start = self._prev = self._counters()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -138,8 +181,8 @@ class Sampler:
     def _sample(self):
         c = self._counters()
         dt = max(1e-9, c["t"] - self._prev["t"])
-        host_cpu = psutil.cpu_percent(None)
-        s = dict(elapsed_s=round(c["t"] - self.start["t"], 3),
+        host_cpu = round(host_cpu_pct(self._prev["host"], c["host"]), 1)
+        s = dict(elapsed_s=round(c["t"] - self.start["t"], 3), phase=current_phase() or None,
                  host_cpu_pct=host_cpu,
                  tool_cores=round((c["cpu"] - self._prev["cpu"]) / dt, 3),
                  tool_rss_bytes=c["rss"], tool_procs=c["procs"], host_mem_used_bytes=c["host_mem"],
@@ -154,7 +197,6 @@ class Sampler:
             self.peak["work"] = max(self.peak["work"], dir_bytes(self.work_dir))
         self._prev = c
         self.samples += 1
-        self._host_cpu_sum += host_cpu
         pk = self.peak
         pk["rss"] = max(pk["rss"], c["rss"])
         pk["host_mem"] = max(pk["host_mem"], c["host_mem"])
@@ -170,10 +212,11 @@ class Sampler:
         dur = max(1e-9, b["t"] - a["t"])
         cpu = b["cpu"] - a["cpu"]
         out = dict(duration_s=dur, cpu_s=cpu, cores_used=cpu / dur, cores_used_peak=pk["tree_cpu"],
-                   host_cpus=self.ncpu, host_cpu_avg_pct=self._host_cpu_sum / max(1, self.samples),
+                   host_cpus=self.ncpu, host_cpu_avg_pct=host_cpu_pct(a["host"], b["host"]),
                    host_cpu_peak_pct=pk["host_cpu"], rss_peak_bytes=pk["rss"], host_mem_peak_bytes=pk["host_mem"],
                    procs_peak=pk["procs"],
                    net_in_bytes=b["net_in"] - a["net_in"], net_out_bytes=b["net_out"] - a["net_out"],
+                   net_loopback_bytes=b["net_lo"] - a["net_lo"],
                    disk_read_bytes=b["disk_r"] - a["disk_r"], disk_write_bytes=b["disk_w"] - a["disk_w"],
                    resource_samples=self.samples)
         if self.track_pg:
@@ -181,6 +224,64 @@ class Sampler:
         if self.work_dir:
             out["work_dir_peak_bytes"] = max(pk["work"], dir_bytes(self.work_dir))
         return out
+
+
+@contextlib.contextmanager
+def phase(name):
+    """Name what the scenario is doing for the samples taken meanwhile."""
+    old = _PHASE[0]
+    _PHASE[0] = name
+    try:
+        yield
+    finally:
+        _PHASE[0] = old
+
+
+class PhaseMeter:
+    """Totals per phase from counter differences: exact however short a phase is.
+
+        meter = PhaseMeter()
+        with meter("commit"): ...
+        for row in meter.rows(): run.record(op="phase_resources", **row)
+
+    cpu_s is this process (DuckDB and PyIceberg run in it). pg_cpu_s is Postgres on this machine; its process
+    list is refreshed every few seconds, not per phase, because finding processes costs more than a commit does.
+    """
+
+    def __init__(self, track_pg=True):
+        self.tot = {}
+        self.track_pg = track_pg
+        self._pg, self._pg_at = [], 0.0
+
+    def _pg_cpu(self):
+        if not self.track_pg:
+            return 0.0
+        now = time.monotonic()
+        if now - self._pg_at > 5.0:
+            self._pg, self._pg_at = _pg_procs(), now
+        return _cpu_rss(self._pg)[0]
+
+    @contextlib.contextmanager
+    def __call__(self, name):
+        rx0, tx0, lo0 = net_bytes()
+        c0, p0, t0 = process_cpu_s(), self._pg_cpu(), time.perf_counter()
+        with phase(name):
+            try:
+                yield
+            finally:
+                rx1, tx1, lo1 = net_bytes()
+                d = self.tot.setdefault(name, dict(n=0, wall_s=0.0, cpu_s=0.0, pg_cpu_s=0.0, net_in_bytes=0,
+                                                   net_out_bytes=0, net_loopback_bytes=0))
+                d["n"] += 1
+                d["wall_s"] += time.perf_counter() - t0
+                d["cpu_s"] += process_cpu_s() - c0
+                d["pg_cpu_s"] += max(0.0, self._pg_cpu() - p0)
+                d["net_in_bytes"] += rx1 - rx0
+                d["net_out_bytes"] += tx1 - tx0
+                d["net_loopback_bytes"] += lo1 - lo0
+
+    def rows(self):
+        return [dict(phase=k, **v) for k, v in self.tot.items()]
 
 
 def process_cpu_s():

@@ -97,7 +97,7 @@ def workers(run, p):
     mem = parse_bytes(prof.memory_limit)
     for v in _variants(p):
         meta = lake.variant_meta(sc, v)
-        for layout in p.get("layouts", lake.LAYOUTS):
+        for layout in p.get("layouts", lake.READ_LAYOUTS):
             reference = {}
             for budget in budgets:
                 for w in levels:

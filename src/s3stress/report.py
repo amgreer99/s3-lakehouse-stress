@@ -13,7 +13,7 @@ import duckdb
 from . import s3 as s3mod
 
 # Colour follows the layout, never its rank. Validated categorical slots, in fixed order.
-COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac", "hive_direct": "#008a17",
+COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg": "#f2a600", "hive_naive": "#ee7fac", "hive_direct": "#008a17", "scheme": "#6a4ce2",
           "put": "#257de0", "get": "#f47230", "mixed": "#00b894", "range": "#f2a600", "flat": "#257de0", "nested": "#f47230"}
 POLICY_COLORS = {"hive:none": "#257de0", "hive:compact": "#f47230", "index:compact": "#00b894", "ducklake:none": "#f2a600",
                  "ducklake:compact": "#ee7fac", "ducklake:inline": "#008a17", "iceberg:none": "#6a4ce2",
@@ -21,10 +21,11 @@ POLICY_COLORS = {"hive:none": "#257de0", "hive:compact": "#f47230", "index:compa
 POLICY_EXTRA = {"ducklake:inline_part": "#8a8a8a"}      # outside the default set; neutral, so the eight hues stay fixed
 COLORS.update(POLICY_COLORS)
 COLORS.update(POLICY_EXTRA)
-ORDER = list(POLICY_COLORS) + list(POLICY_EXTRA) + ["hive", "index", "ducklake", "iceberg", "hive_naive", "hive_direct", "put", "get", "mixed", "range", "flat", "nested"]
+ORDER = list(POLICY_COLORS) + list(POLICY_EXTRA) + ["hive", "index", "ducklake", "iceberg", "scheme", "hive_naive", "hive_direct", "put", "get", "mixed", "range", "flat", "nested"]
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 LAYOUT_NAMES = {"hive": "Hive (no catalog)", "index": "Hive + index file", "ducklake": "DuckLake", "iceberg": "Iceberg",
-                "hive_naive": "Hive, no path predicates", "hive_direct": "Hive, computed paths"}
+                "hive_naive": "Hive, no path predicates", "hive_direct": "Hive, computed paths",
+                "scheme": "Fixed scheme (exact keys)"}
 
 
 GROUP_NAMES = {"packet": "one packet", "all": "every channel", "channel": "one channel"}
@@ -549,7 +550,7 @@ def report(cfg, run_ids, out=None):
                  "DuckDB thread; divide by the wall time for cores kept busy. A query with a long wall time and few CPU "
                  "seconds was waiting on storage, not computing. Buffer = DuckDB's peak buffer memory for the query; "
                  "spill = the most it wrote to its temp directory.")
-            lays = [l for l in ("hive", "index", "ducklake", "iceberg") if any(r_[2] == l for r_ in rows)]
+            lays = [l for l in ("hive", "scheme", "index", "ducklake", "iceberg") if any(r_[2] == l for r_ in rows)]
             piv = {}
             for r_ in rows:
                 piv.setdefault((r_[0], r_[8], r_[1], r_[7]), {})[r_[2]] = r_

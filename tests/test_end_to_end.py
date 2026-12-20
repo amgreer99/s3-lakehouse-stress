@@ -70,6 +70,7 @@ scenario = "maint.commits"
 commits = 5
 [[step]]
 scenario = "maint.ingest"
+allow_local_catalog = true     # toy run: inlining is only judged with a Postgres catalog
 hours = 1
 flush_minutes = 5
 packets = 2
@@ -78,6 +79,7 @@ probe_every = 4
 [[step]]
 id = "ingest.part"
 scenario = "maint.ingest"
+allow_local_catalog = true     # toy run: inlining is only judged with a Postgres catalog
 hours = 1
 flush_minutes = 5
 packets = 2
@@ -118,7 +120,7 @@ def test_generate_then_run(cfg, tmp_path):
     agree = [r for r in recs if r["op"] == "agreement"]
     assert agree and all(r["agree"] for r in agree)            # every layout returns the same answers
     layouts = {r["layout"] for r in recs if r["op"] == "query" and r.get("mode") == "cold"}
-    assert layouts == {"hive", "index", "ducklake", "iceberg", "hive_naive", "hive_direct"}
+    assert layouts == {"hive", "index", "ducklake", "iceberg", "scheme", "hive_naive", "hive_direct"}
     total = [r for r in recs if r["op"] == "query" and r["query"] == "q7_count_all" and r["variant"] == "base"]
     assert {r["result_rows"] for r in total} == {1}
 
@@ -133,7 +135,7 @@ def test_generate_then_run(cfg, tmp_path):
     probes = [r for r in recs if r["op"] == "ingest_probe"]
     assert probes and all(r.get("correct", True) for r in probes)                     # no policy loses or doubles rows
     ing = {f'{r["layout"]}:{r["policy"]}': r for r in recs if r["op"] == "ingest_summary"}
-    assert set(ing) == {"hive:none", "hive:compact", "index:compact", "ducklake:none", "ducklake:compact",
+    assert set(ing) == {"hive:none", "hive:compact", "scheme:compact", "index:compact", "ducklake:none", "ducklake:compact",
                         "ducklake:inline", "ducklake:inline_part", "iceberg:none", "iceberg:compact"}
 
     # resource tracking: one summary per step, a time series, and per-query compute
@@ -145,7 +147,7 @@ def test_generate_then_run(cfg, tmp_path):
     assert all("cpu_s" in r and r["rss_bytes"] > 0 for r in cold)
     assert any(r.get("peak_buffer_bytes") for r in cold)       # DuckDB writes no profile for some metadata-only queries
     lv = [r for r in recs if r["op"] == "workers_level"]
-    assert {(r["layout"], r["workers"]) for r in lv} == {(l, w) for l in ("hive", "index", "ducklake", "iceberg") for w in (1, 2)}
+    assert {(r["layout"], r["workers"]) for r in lv} == {(l, w) for l in ("hive", "index", "ducklake", "iceberg", "scheme") for w in (1, 2)}
     assert all(r["agree"] and r["queries_done"] == 5 * r["workers"] and r["queries_per_s"] > 0 for r in lv)
     gr = [r for r in recs if r["op"] == "catalog_growth"]
     assert {r["layout"] for r in gr} == {"hive", "index", "ducklake", "iceberg"}
@@ -153,6 +155,33 @@ def test_generate_then_run(cfg, tmp_path):
     assert len(base) == 2 and base[1][1] > base[0][1] and base[1][2] > base[0][2]       # more days, more metadata
     assert ing["hive:compact"]["final_data_files"] < ing["hive:none"]["final_data_files"]
     assert ing["hive:compact"]["write_amplification"] > 1.0 and ing["hive:none"]["write_amplification"] == 1.0
+
+    # accounting: live data and leftovers are told apart, and every maintaining policy cleans up after itself
+    assert ing["iceberg:compact"]["write_amplification"] > 1.0            # dead files no longer count as kept
+    assert ing["iceberg:compact"]["leftover_files"] == 0 and ing["ducklake:compact"]["leftover_files"] == 0
+    assert ing["hive:compact"]["leftover_files"] == 0
+    assert ing["scheme:compact"]["leftover_files"] > 0                    # one cycle of grace before deletion
+    assert ing["ducklake:inline"]["catalog_bytes_written"] > 0
+    assert ing["ducklake:inline"]["write_amplification_total"] > ing["ducklake:inline"]["write_amplification"]
+    ph = {(r["layout"], r["policy"], r["phase"]) for r in recs if r["op"] == "phase_resources"}
+    assert {("hive", "compact", x) for x in ("commit", "maintenance", "probe")} <= ph
+
+    # the fixed scheme: computed keys are exactly the files that exist, for every way of cutting the data
+    from s3stress import lake, queries
+    sc_ = s3mod.Scratch(cfg)
+    for v in ("base", "6h_pkt", "day", "ch_2d", "pg2_day", "ch_12h"):
+        days = lake.variant_days(sc_, v)
+        fs = [f for d in days for f in d["files"]]
+        lo = min(f["min_scet_ms"] for f in fs) // 86_400_000 * 86_400_000
+        hi = (max(f["max_scet_ms"] for f in fs) // 86_400_000 + 1) * 86_400_000
+        everything = queries.Query("all", "all", "count(*)", "", None, None, lo, hi)
+        keys = lake.scheme_keys(lake.vroot(sc_, v), lake.variant_meta(sc_, v), sorted(d["date"] for d in days),
+                                sorted({f["gid"] for f in fs if f.get("gid") is not None}),
+                                {f["gid"]: f["pkt"] for f in fs if f.get("pkt") is not None}, everything)
+        assert sorted(keys) == sorted(f["key"] for f in fs), v
+    import pytest
+    with pytest.raises(s3mod.GuardError):                                  # DuckLake maintenance never touches shared files
+        lake.ducklake_maintain(None, "base", "cleanup")
 
     # The test steps never write to the source bucket, and leave nothing outside the scratch prefix.
     assert sorted(s3mod.list_keys(s3mod.source_reader(cfg), cfg.source.bucket, "", with_size=True)) == src_before
@@ -166,7 +195,22 @@ def test_generate_then_run(cfg, tmp_path):
     assert "report.html" in report(cfg, ["e2e"])
     assert os.path.getsize(os.path.join(cfg.results_dir, "e2e", "report.html")) > 5000
 
-    from s3stress.cli import main                              # cleanup stays inside the scratch prefix
+    from s3stress.cli import main
+    # a killed run's leftovers: a private copy, a local catalog file and an unfinished multipart upload
+    sc.put("s3stress/lake/tmp-dead-run-compact-hive/telemetry/x.parquet", b"x")
+    sc.cl.create_multipart_upload(Bucket=sc.bucket, Key="s3stress/lake/tmp-dead-run-compact-hive/big.parquet")
+    stale = os.path.join(cfg.work_dir, "catalogs", "tmp-dead-run-compact-ducklake.ducklake")
+    open(stale, "w").close()
+    n_before = len(s3mod.list_keys(sc.cl, sc.bucket, ""))
+    assert main(["--config", cfg.path, "cleanup", "--tmp"]) == 0           # without --yes nothing is deleted
+    assert len(s3mod.list_keys(sc.cl, sc.bucket, "")) == n_before and os.path.exists(stale)
+    assert main(["--config", cfg.path, "cleanup", "--tmp", "--yes"]) == 0
+    left = s3mod.list_keys(sc.cl, sc.bucket, "")
+    assert len(left) == n_before - 1 and not [k for k in left if "/lake/tmp-" in k] and not os.path.exists(stale)
+    assert not sc.cl.list_multipart_uploads(Bucket=sc.bucket).get("Uploads")
+    assert [k for k in left if "/lake/base/" in k]                         # shared data untouched
+
+    # cleanup --all stays inside the scratch prefix
     assert main(["--config", cfg.path, "cleanup", "--all", "--yes"]) == 0
     assert s3mod.list_keys(sc.cl, sc.bucket, "") == []
     assert sorted(s3mod.list_keys(s3mod.source_reader(cfg), cfg.source.bucket, "", with_size=True)) == src_before

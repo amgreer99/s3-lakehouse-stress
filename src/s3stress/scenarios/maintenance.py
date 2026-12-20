@@ -101,9 +101,9 @@ def _groups(files):
     return g
 
 
-def _merge_group(con, sc, directory, files):
+def _merge_group(con, sc, directory, files, name="compacted-0000.parquet"):
     """Rewrite one directory's small files as a single sorted file. Returns its key and statistics."""
-    key = f"{directory}/compacted-0000.parquet"
+    key = f"{directory}/{name}"
     srcs = ", ".join(f"'s3://{sc.bucket}/{f['key']}'" for f in files)
     con.execute(f"""COPY (SELECT {lake.COLUMNS} FROM read_parquet([{srcs}]) ORDER BY channel_id, scet)
                     TO 's3://{sc.bucket}/{sc.check(key)}'
@@ -202,7 +202,7 @@ def compact(run, p):
                         _write_days(sc, root, new)
                     note = "rewrite with DuckDB, one file per day and packet"
                 elif layout == "ducklake":
-                    con.execute("CALL ducklake_merge_adjacent_files('lake', 'telemetry')")
+                    lake.ducklake_maintain(con, tmp, "merge")
                     peak = _storage(sc, root)
                     note = "ducklake_merge_adjacent_files on this table only (files merge up to the target file size)"
                 elif layout == "iceberg":
@@ -229,8 +229,8 @@ def compact(run, p):
                 run.record(op="storage", phase="peak", **common, **peak)
             t0 = time.perf_counter()
             if layout == "ducklake":
-                con.execute("CALL ducklake_expire_snapshots('lake', older_than => now())")
-                con.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
+                lake.ducklake_maintain(con, tmp, "expire")
+                lake.ducklake_maintain(con, tmp, "cleanup")
             elif layout == "iceberg":
                 try:
                     import datetime as dt_

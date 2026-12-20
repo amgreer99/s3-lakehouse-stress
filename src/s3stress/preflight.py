@@ -15,6 +15,15 @@ def _err(e):
     return f"{type(e).__name__}: {e}"
 
 
+def scratch_need_gb(dataset_gb, days=270):
+    """Peak scratch space the shipped plans need for a dataset of this size, by arithmetic from the plan files:
+    the staged copy (1x), seven 30-day strategy variants (about 1.2x their share each, small files compress worse),
+    four 3-day small-file variants (about 1.6x their share on average), then 20 % for maintenance peaks, where a
+    compaction briefly holds old and new files together."""
+    per_day = dataset_gb / max(1, days)
+    return (dataset_gb + 7 * 30 * per_day * 1.2 + 4 * 3 * per_day * 1.6) * 1.2
+
+
 def preflight(cfg, log=print):
     ok = True
 
@@ -101,7 +110,27 @@ def preflight(cfg, log=print):
         import os
         os.makedirs(cfg.work_dir, exist_ok=True)
         free = shutil.disk_usage(cfg.work_dir).free / 2**30
-        return f"{free:.0f} GiB free in {cfg.work_dir}"
-    check("local work directory", disk, "set [local] work_dir to a writable path on fast local disk")
+        need = float(cfg.limits.get("work_dir_min_free_gb", 5))
+        if free < need:
+            raise RuntimeError(f"{free:.1f} GiB free in {cfg.work_dir}, below [limits] work_dir_min_free_gb = {need:g}")
+        return f"{free:.0f} GiB free in {cfg.work_dir} (at least {need:g} required; DuckDB spills here on large sorts)"
+    check("local work directory", disk, "free space, or set [local] work_dir to a path on a larger fast local disk")
+
+    def space():
+        """S3 has no call for free space. Compare what the plans need [arithmetic] with what the operator allows."""
+        man = ds.read_manifest(s3mod.source_reader(cfg), cfg) or {}
+        data_gb = float(man.get("bytes", 0)) / 1e9
+        need = scratch_need_gb(data_gb, int(man.get("days") or 270))
+        budget = float(cfg.limits.get("scratch_budget_gb", 0))
+        if not budget:
+            return (f"NOT CHECKED. The plans need about {need:.0f} GB of scratch at the peak for a {data_gb:.1f} GB dataset "
+                    f"[arithmetic]. S3 cannot report free space: ask the operator and set [limits] scratch_budget_gb")
+        used = sum(sz for _, sz in s3mod.Scratch(cfg).list(cfg.scratch.prefix + "/", with_size=True)) / 1e9
+        if used + need > budget:
+            raise RuntimeError(f"scratch holds {used:.1f} GB and the plans need about {need:.0f} GB more at the peak "
+                               f"[arithmetic], over the {budget:g} GB budget")
+        return f"{used:.1f} GB used + about {need:.0f} GB needed [arithmetic] fits the {budget:g} GB budget"
+    check("scratch space", space, "clean up (`s3stress cleanup --tmp`, then --lake if finished), stage fewer days in "
+                                  "02-layouts-build.toml, or ask the operator for more space")
     log("preflight " + ("passed" if ok else "FAILED"))
     return ok

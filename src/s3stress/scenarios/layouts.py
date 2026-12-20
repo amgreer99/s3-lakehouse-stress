@@ -7,6 +7,7 @@
                    Hive is read three ways: with path predicates over a glob of the tree ("hive"), with no path
                    predicates ("hive_naive", opt in), and with computed paths ("hive_direct": the client builds
                    the directory names from the key scheme and never walks the tree).
+                   "scheme" goes one step further: exact object keys from a fixed naming rule, so no LIST at all.
 
 layout.query only reads. It can run from any client (the VM, a laptop) against what another client built.
 """
@@ -47,7 +48,7 @@ def query(run, p):
     cfg = run.cfg
     sc = s3mod.Scratch(cfg)
     repeats = int(p.get("repeats", 3))
-    layouts = list(p.get("layouts", lake.LAYOUTS))
+    layouts = list(p.get("layouts", lake.READ_LAYOUTS))
     for v in _variants(p):
         meta = lake.variant_meta(sc, v)
         days = lake.variant_days(sc, v)
@@ -70,7 +71,7 @@ def query(run, p):
                     for q in qs:
                         if naive and q.id in p.get("naive_skip", ["q7_count_all", "q5_day_scan", "q3_rollup"]):
                             continue
-                        if direct and q.t0_ms is None:               # nothing to compute a path from
+                        if (direct or layout == "scheme") and q.t0_ms is None:   # nothing to compute a path from
                             continue
                         reps = repeats if mode == "cold" else 2      # warm: run twice, keep the second
                         for i in range(reps):

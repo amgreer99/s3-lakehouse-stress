@@ -33,6 +33,8 @@ def main(argv=None):
     c = sub.add_parser("cleanup", help="delete scratch data: one run's objects, or the shared lake copies")
     c.add_argument("--run-id", default=None)
     c.add_argument("--lake", action="store_true", help="delete the shared staged dataset copies and layouts")
+    c.add_argument("--tmp", action="store_true", help="delete what crashed or killed runs left behind: every private "
+                   "lake/tmp-* copy, their catalogs, and unfinished multipart uploads")
     c.add_argument("--all", action="store_true", help="delete everything under the scratch prefix")
     c.add_argument("--yes", action="store_true", help="actually delete (without it, only counts are shown)")
     a = ap.parse_args(argv)
@@ -79,24 +81,11 @@ def main(argv=None):
         print((publish if a.cmd == "publish" else fetch)(cfg, a.run_id))
         return 0
     if a.cmd == "cleanup":
-        from . import s3 as s3mod
-        sc = s3mod.Scratch(cfg)
-        if a.all:
-            prefix = cfg.scratch.prefix
-        elif a.lake:
-            prefix = sc.key("lake")
-        elif a.run_id:
-            prefix = sc.key("runs", a.run_id)
-        else:
-            print("choose --run-id ID, --lake or --all", file=sys.stderr)
+        from .cleanup import cleanup
+        if not (a.all or a.lake or a.run_id or a.tmp):
+            print("choose --run-id ID, --tmp, --lake or --all", file=sys.stderr)
             return 2
-        prefix = prefix.rstrip("/") + "/"
-        keys = sc.list(prefix, with_size=True)
-        print(f"s3://{sc.bucket}/{prefix}: {len(keys):,} objects, {sum(s for _, s in keys) / 1e9:.3f} GB")
-        if not a.yes:
-            print("nothing deleted. Add --yes to delete them.")
-            return 0
-        print(f"deleted {sc.delete_keys([k for k, _ in keys]):,} objects")
+        cleanup(cfg, run_id=a.run_id, tmp=a.tmp, lake_area=a.lake, everything=a.all, yes=a.yes)
         return 0
     return 2
 

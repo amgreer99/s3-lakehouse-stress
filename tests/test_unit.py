@@ -86,3 +86,28 @@ def test_sampler_counts_cpu_and_memory():
     assert seen and r["resource_samples"] == len(seen)
     assert 0.2 < r["cpu_s"] < 2.0 and r["rss_peak_bytes"] > 0 and r["duration_s"] >= 0.4
     assert parse_bytes("32GB") == 32 * 2**30 and parse_bytes("512MB") == 512 * 2**20 and parse_bytes("") == 0
+
+
+def test_host_cpu_comes_from_cpu_time_differences():
+    import time
+    from s3stress.resources import host_cpu, host_cpu_pct, PhaseMeter
+    a = host_cpu()
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < 0.5:
+        sum(i * i for i in range(10_000))
+    pct = host_cpu_pct(a, host_cpu())
+    assert 0 < pct <= 100
+    m = PhaseMeter(track_pg=False)
+    with m("busy"):
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < 0.2:
+            sum(i * i for i in range(10_000))
+    with m("idle"):
+        time.sleep(0.2)
+    rows = {r["phase"]: r for r in m.rows()}
+    assert rows["busy"]["cpu_s"] > 0.1 > rows["idle"]["cpu_s"] and rows["busy"]["n"] == 1
+
+
+def test_scratch_need_is_about_twice_the_dataset():
+    from s3stress.preflight import scratch_need_gb
+    assert 190 < scratch_need_gb(100, 270) < 260
