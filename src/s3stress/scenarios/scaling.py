@@ -174,6 +174,7 @@ def growth(run, p):
             con = tbl = None
             try:
                 sc.delete_prefix(root + "/")
+                lake.claim(sc, root)
                 _drop_catalogs(cfg, tmp, layout)
                 if layout == "ducklake":
                     con = duck.connect(cfg, extensions=("httpfs", "ducklake"))

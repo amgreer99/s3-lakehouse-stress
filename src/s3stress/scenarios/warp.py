@@ -6,7 +6,7 @@ second tool that agrees with the first is worth more than either alone. Install:
 
 Safety. warp's default is to DELETE EVERYTHING in its bucket before and after a run. This wrapper never lets that
 happen: it always passes --noclear and a --prefix under the scratch prefix (checked by the same guard as every
-other write), refuses any extra flag that could undo either, and removes only that prefix afterwards. Verified on
+other write), passes through only an allowlist of extra flags, and removes only that prefix afterwards. Verified on
 the local stand-in: objects elsewhere in the bucket were untouched. Credentials go to warp in its environment,
 never on the command line or into the log.
 
@@ -22,8 +22,40 @@ from .. import s3 as s3mod
 from . import scenario
 
 OPS = ("get", "put", "mixed", "stat", "list", "delete")
-FORBIDDEN = ("--bucket", "--prefix", "--noprefix", "--host", "--access-key", "--secret-key", "--session-token",
-             "--noclear", "--list-existing", "--benchdata", "--serverprof", "--influxdb")
+# extra_args is an allowlist: only these warp flags may be passed through, and nothing else. A blocklist cannot be
+# trusted here, because the flag parser accepts -flag, --flag, -flag=value and --flag=value alike, and one missed
+# spelling of --bucket or --noprefix would point warp's clearing at shared data. True = the flag takes a value.
+ALLOWED_EXTRA = {"get-distrib": True, "put-distrib": True, "stat-distrib": True, "delete-distrib": True,
+                 "autoterm": False, "autoterm.dur": True, "autoterm.pct": True, "obj.randsize": False,
+                 "range": False, "analyze.dur": True, "analyze.skip": True}
+
+
+def check_extra_args(extra):
+    """Validate extra_args against the allowlist. Returns the arguments normalised to --name[=value] form."""
+    out, want_value = [], None
+    for raw in extra:
+        arg = str(raw)
+        if want_value:                                # the value of the previous flag
+            if arg.startswith("-") and not arg.lstrip("-").replace(".", "").isdigit():
+                raise s3mod.GuardError(f"extra_args: --{want_value} needs a value, got {arg!r}")
+            out[-1] += "=" + arg
+            want_value = None
+            continue
+        if not arg.startswith("-"):
+            raise s3mod.GuardError(f"extra_args: {arg!r} is not a flag; positional arguments are not allowed")
+        name, eq, value = arg.lstrip("-").partition("=")
+        if name not in ALLOWED_EXTRA:
+            raise s3mod.GuardError(f"extra_args: {arg!r} is not allowed. The wrapper owns the bucket, prefix, hosts, "
+                                   f"credentials and clearing; allowed flags are {sorted(ALLOWED_EXTRA)}")
+        takes = ALLOWED_EXTRA[name]
+        if eq and not takes:
+            raise s3mod.GuardError(f"extra_args: --{name} takes no value")
+        out.append(f"--{name}" + (f"={value}" if eq else ""))
+        if takes and not eq:
+            want_value = name
+    if want_value:
+        raise s3mod.GuardError(f"extra_args: --{want_value} needs a value")
+    return out
 
 
 def _read_result(path):
@@ -68,10 +100,7 @@ def warp(run, p):
     op = p.get("op", "mixed")
     if op not in OPS:
         raise ValueError(f"op must be one of {OPS}")
-    extra = [str(x) for x in p.get("extra_args", [])]
-    bad = [x for x in extra if x.split("=")[0] in FORBIDDEN]
-    if bad:
-        raise s3mod.GuardError(f"extra_args may not set {bad}: the wrapper owns the bucket, prefix and clearing flags")
+    extra = check_extra_args(p.get("extra_args", []))
     prefix = sc.check(sc.key("warp", f"{run.run_id}-{run.ctx.get('step', 'warp')}")) + "/"
     key, sec, tok = s3mod.credentials(cfg, cfg.scratch.profile)
     env = dict(os.environ, WARP_ACCESS_KEY=key, WARP_SECRET_KEY=sec)
@@ -88,6 +117,8 @@ def warp(run, p):
     os.makedirs(out_dir, exist_ok=True)
     levels = p.get("concurrent", [16])
     levels = levels if isinstance(levels, list) else [levels]
+    from .. import lake
+    lake.claim(sc, prefix.rstrip("/"))            # so `cleanup` can tell whose prefix this is if the run is killed
     try:
         for conc in levels:
             conc = int(min(int(conc), cfg.limits["max_concurrency"]))

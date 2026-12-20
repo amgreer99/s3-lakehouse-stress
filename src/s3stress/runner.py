@@ -7,6 +7,7 @@ import traceback
 
 import psutil
 
+from . import lake
 from .pgstats import PgStats
 from .resources import Sampler
 from .results import Run, collect, host_info, now
@@ -44,6 +45,7 @@ def run_plan(cfg, plan_path, run_id=None, only=None, redo=None):
     name = plan.get("name", os.path.splitext(os.path.basename(plan_path))[0])
     run_id = run_id or f"{name}-{cfg.client_label}-{time.strftime('%Y%m%d-%H%M%S')}"
     run = Run(cfg, run_id)
+    lake.OWNER[0] = run_id            # private copies and catalogs made from here on carry this run id
     run.state.update(plan=name, plan_path=plan_path, client=cfg.client_label, host=host_info(),
                      endpoint=cfg.endpoint_url or "aws", source=cfg.source.url(), scratch=cfg.scratch.url())
     run.save_state()

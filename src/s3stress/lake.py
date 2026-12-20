@@ -46,6 +46,15 @@ READ_LAYOUTS = LAYOUTS + ("scheme",)
 COLUMNS = "channel_id, packet, scet, ert, dn, eu"
 
 
+OWNER = [None]                    # run id of the run in progress (set by the runner); stamped on private copies
+
+
+def claim(sc, name):
+    """Mark a private variant (lake/tmp-...) or a warp prefix with the run that owns it. `cleanup` reads this to
+    scope by run exactly: run ids may contain hyphens, so the name alone cannot say where the run id ends."""
+    sc.put(f"{name}/_owner.json", json.dumps(dict(run_id=OWNER[0], created=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))))
+
+
 def vroot(sc, variant):
     return sc.key("lake", variant)
 
@@ -308,7 +317,8 @@ def ducklake_schema(variant):
     """Postgres schema holding one variant's DuckLake catalog."""
     import hashlib
     import re
-    return "s3s_" + hashlib.md5(variant.encode()).hexdigest()[:8] + "_" + re.sub(r"[^a-z0-9]+", "_", variant.lower())[:40]
+    # A name tag, not security. SHA-256 is used because MD5 is refused outright on a FIPS-mode host (RHEL 9).
+    return "s3s_" + hashlib.sha256(variant.encode()).hexdigest()[:8] + "_" + re.sub(r"[^a-z0-9]+", "_", variant.lower())[:40]
 
 
 def ducklake_kind(cfg):
@@ -361,6 +371,11 @@ def attach_ducklake(con, cfg, sc, variant, read_only=False, inline_rows=0):
     if read_only:
         opts += ", READ_ONLY"
     con.execute(f"ATTACH '{target}' AS lake ({opts})")
+    if not read_only and cfg.ducklake_postgres and variant.startswith("tmp-"):
+        # Say whose private catalog this is, in the schema itself, so cleanup can match a run exactly.
+        _pg_admin(con, cfg)
+        tag = json.dumps(dict(variant=variant, run_id=OWNER[0])).replace("'", "''")
+        con.execute(f"""CALL postgres_execute('pgadmin', $c$ COMMENT ON SCHEMA "{ducklake_schema(variant)}" IS '{tag}' $c$)""")
     if not read_only:
         # Inlining is off unless a scenario asks for it. DuckLake's own writes (compaction, flushes) use the same
         # Parquet settings as the dataset, so a size change after maintenance is not just a codec change.
@@ -380,18 +395,34 @@ DUCKLAKE_MAINTENANCE = {
 }
 
 
-def ducklake_maintain(con, variant, what):
-    """Run one DuckLake maintenance call, on a private variant only.
+def ducklake_foreign_files(con, cfg, sc, variant):
+    """How many files this catalog names that live outside the variant's own prefix, with one example path."""
+    meta = f'__ducklake_metadata_lake."{ducklake_schema(variant)}"' if cfg.ducklake_postgres else "__ducklake_metadata_lake"
+    own = f"s3://{sc.bucket}/{vroot(sc, variant)}/"
+    n, example = con.execute(f"""SELECT count(*), min(path) FROM {meta}.ducklake_data_file
+                                 WHERE NOT path_is_relative AND NOT starts_with(path, ?)""", [own]).fetchall()[0]
+    return int(n), example
+
+
+def ducklake_maintain(con, cfg, sc, variant, what):
+    """Run one DuckLake maintenance call, only where it cannot destroy data another layout reads.
 
     DuckLake treats files registered with ducklake_add_data_files as its own: after a merge, expiring snapshots and
     cleaning up DELETES the original files, wherever they live (measured: 6 of 6 registered files outside the data
-    path were removed). The shared variants' files are also read by the Hive, index, scheme and Iceberg layouts, so
-    maintenance on a catalog over a shared variant would destroy them for every layout. Private variants are the
-    `tmp-...` copies a scenario makes for itself.
+    path were removed). The shared variants' files are also read by the Hive, index, scheme and Iceberg layouts.
+
+    Two checks, both must pass:
+      the variant is a scenario's private copy (its name starts with tmp-), and
+      every file the catalog names lives under that private copy's own prefix. A private catalog that registered
+      shared files (layout.growth builds such catalogs to measure their size) is refused like a shared one.
     """
     if not variant.startswith("tmp-"):
         raise s3mod.GuardError(f"refusing DuckLake {what} on shared variant {variant!r}: it can delete data files the "
                                f"other layouts read. Maintenance runs only on a scenario's private tmp- copy.")
+    n, example = ducklake_foreign_files(con, cfg, sc, variant)
+    if n:
+        raise s3mod.GuardError(f"refusing DuckLake {what} on {variant!r}: its catalog names {n:,} file(s) outside its "
+                               f"own prefix (for example {example}). Maintenance could delete them for every layout.")
     con.execute(DUCKLAKE_MAINTENANCE[what])
 
 
@@ -549,11 +580,6 @@ class Reader:
         self.src = None
         self._dates = None
         self._scheme = None
-        if layout == "scheme":            # the fixed facts a scheme reader is built with; loaded before any timing
-            days = variant_days(self.sc, variant)
-            fs = [f for d in days for f in d["files"]]
-            self._scheme = (sorted(d["date"] for d in days), sorted({f["gid"] for f in fs if f.get("gid") is not None}),
-                            {f["gid"]: f["pkt"] for f in fs if f.get("pkt") is not None})
 
     def open(self):
         """Connect and do whatever a fresh client must do before its first query. Returns seconds and requests."""
@@ -563,6 +589,18 @@ class Reader:
         self.con = duck.connect(self.cfg, profile=self.profile, extensions=ext, cold=self.cold)
         duck.http_reset(self.con)
         extra = {}
+        if self.layout == "scheme":
+            # The fixed facts a scheme reader is built with: the dates that hold data, the ids that exist and each
+            # channel's packet. A deployed client would have them as configuration (the channel dictionary and the
+            # mission start date). Here they are read from the variant's manifests, inside the timed open, so the
+            # cost of getting them is on the record and not hidden. Per-query numbers assume they are in hand.
+            t1 = time.perf_counter()
+            days = variant_days(self.sc, self.variant)
+            fs = [f for d in days for f in d["files"]]
+            self._scheme = (sorted(d["date"] for d in days), sorted({f["gid"] for f in fs if f.get("gid") is not None}),
+                            {f["gid"]: f["pkt"] for f in fs if f.get("pkt") is not None})
+            extra.update(scheme_setup_s=time.perf_counter() - t1, scheme_setup_requests=len(days) + 1,
+                         scheme_setup_note="manifest GETs + 1 LIST, by boto3 (not in the DuckDB request counts)")
         if self.layout in ("hive", "index", "scheme"):
             self.src = f"read_parquet('{data_glob(self.sc, self.variant, self.meta)}', hive_partitioning = true)"
         elif self.layout == "ducklake":

@@ -35,6 +35,8 @@ def main(argv=None):
     c.add_argument("--lake", action="store_true", help="delete the shared staged dataset copies and layouts")
     c.add_argument("--tmp", action="store_true", help="delete what crashed or killed runs left behind: every private "
                    "lake/tmp-* copy, their catalogs, and unfinished multipart uploads")
+    c.add_argument("--older-than", default="6h", help="with --tmp or --run-id: only remove private copies idle at least "
+                   "this long (default 6h; e.g. 30m, 2d; 0 = no age check). Protects runs still in progress")
     c.add_argument("--all", action="store_true", help="delete everything under the scratch prefix")
     c.add_argument("--yes", action="store_true", help="actually delete (without it, only counts are shown)")
     a = ap.parse_args(argv)
@@ -85,7 +87,7 @@ def main(argv=None):
         if not (a.all or a.lake or a.run_id or a.tmp):
             print("choose --run-id ID, --tmp, --lake or --all", file=sys.stderr)
             return 2
-        cleanup(cfg, run_id=a.run_id, tmp=a.tmp, lake_area=a.lake, everything=a.all, yes=a.yes)
+        cleanup(cfg, run_id=a.run_id, tmp=a.tmp, lake_area=a.lake, everything=a.all, yes=a.yes, older_than=a.older_than)
         return 0
     return 2
 

@@ -55,8 +55,8 @@ stop_error_rate = 0.02          # a load sweep stops once a step's error rate pa
 max_concurrency = 256           # hard cap on parallel requests from this client
 sample_interval_s = 1.0         # how often CPU, memory, disk and network are sampled during every step
 work_dir_min_free_gb = 5        # a step refuses to start with less free local disk than this
-scratch_budget_gb = 0           # space the storage operator allows under the scratch prefix. S3 cannot report free
-                                # space, so ask them; 0 means "not told" and preflight says it could not check
+scratch_budget_gb = 2000        # space allowed under the scratch prefix: the bucket quota here is 2 TB. S3 cannot report
+                                # free space, so preflight checks the plans' need against this; 0 = unknown (preflight warns)
 plateau_gain = 0.05
 
 [tools]

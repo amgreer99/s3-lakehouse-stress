@@ -121,29 +121,33 @@ class Sampler:
         self.ncpu = psutil.cpu_count(logical=True) or 1
         self._stop = threading.Event()
         self._thread = None
-        self._dead_cpu = 0.0          # CPU seconds of children that have exited (their counters vanish with them)
-        self._last_children = {}
         self.samples = 0
         self.peak = dict(rss=0, host_mem=0, host_cpu=0.0, tree_cpu=0.0, pg_rss=0, procs=0, work=0)
 
     # -- counters
     def _tree_cpu(self):
-        """CPU seconds and RSS of this process and its descendants, keeping the time of children that exited."""
-        procs = _tree(self.me)[1 if self.children_only else 0:]
-        now = {}
-        rss = 0
-        for p in procs:
+        """CPU seconds and RSS of this process and its descendants.
+
+        A child that has exited no longer has counters of its own, and whatever it used after the last sample would
+        be lost with it. The kernel keeps that time: once a child is waited for, its CPU (and its own waited-for
+        descendants') moves into the parent's children_user/children_system. So the total is: each live process's
+        own time, plus the reaped-children time of each live process. A process is in exactly one of the two at any
+        moment, so nothing is counted twice and nothing is dropped between samples.
+        """
+        procs = _tree(self.me)
+        cpu, rss, n = 0.0, 0, 0
+        for i, p in enumerate(procs):
             try:
                 t = p.cpu_times()
-                now[p.pid] = t.user + t.system
+                cpu += getattr(t, "children_user", 0.0) + getattr(t, "children_system", 0.0)
+                if i == 0 and self.children_only:
+                    continue                  # this process's own time and memory are left out; its children's are not
+                cpu += t.user + t.system
                 rss += p.memory_info().rss
+                n += 1
             except psutil.Error:
                 pass
-        for pid, cpu in self._last_children.items():
-            if pid not in now:
-                self._dead_cpu += cpu
-        self._last_children = now
-        return sum(now.values()) + self._dead_cpu, int(rss), len(now)
+        return cpu, int(rss), n
 
     def _counters(self):
         cpu, rss, n = self._tree_cpu()

@@ -28,6 +28,7 @@ def _clone(run, sc, src_variant, tmp, days):
     meta = lake.variant_meta(sc, src_variant)
     src_root, root = lake.vroot(sc, src_variant), lake.vroot(sc, tmp)
     sc.delete_prefix(root + "/")
+    lake.claim(sc, root)
     sc.put(f"{root}/_variant.json", json.dumps(dict(meta, variant=tmp)))
     sc.cl.copy({"Bucket": sc.bucket, "Key": f"{src_root}/dictionary.parquet"}, sc.bucket, sc.check(f"{root}/dictionary.parquet"))
     t0 = time.perf_counter()
@@ -202,7 +203,7 @@ def compact(run, p):
                         _write_days(sc, root, new)
                     note = "rewrite with DuckDB, one file per day and packet"
                 elif layout == "ducklake":
-                    lake.ducklake_maintain(con, tmp, "merge")
+                    lake.ducklake_maintain(con, cfg, sc, tmp, "merge")
                     peak = _storage(sc, root)
                     note = "ducklake_merge_adjacent_files on this table only (files merge up to the target file size)"
                 elif layout == "iceberg":
@@ -229,8 +230,8 @@ def compact(run, p):
                 run.record(op="storage", phase="peak", **common, **peak)
             t0 = time.perf_counter()
             if layout == "ducklake":
-                lake.ducklake_maintain(con, tmp, "expire")
-                lake.ducklake_maintain(con, tmp, "cleanup")
+                lake.ducklake_maintain(con, cfg, sc, tmp, "expire")
+                lake.ducklake_maintain(con, cfg, sc, tmp, "cleanup")
             elif layout == "iceberg":
                 try:
                     import datetime as dt_
@@ -280,6 +281,7 @@ def commits(run, p):
         common = dict(layout=layout, commits=n)
         try:
             sc.delete_prefix(root + "/")
+            lake.claim(sc, root)
             sc.put(f"{root}/_variant.json", json.dumps(dict(variant=tmp, chunk_minutes=1, by_packet=True)))
             first = seed.slice(0, rows_per)
             f0 = dict(key=f"{root}/telemetry/date={base_files[0]['date']}/pkt={base_files[0]['pkt']}/part-00000.parquet",

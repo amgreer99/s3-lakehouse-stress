@@ -124,8 +124,9 @@ def preflight(cfg, log=print):
         need = scratch_need_gb(data_gb, int(man.get("days") or 270))
         budget = float(cfg.limits.get("scratch_budget_gb", 0))
         if not budget:
-            return (f"NOT CHECKED. The plans need about {need:.1f} GB of scratch at the peak for a {data_gb:.2f} GB dataset "
-                    f"[arithmetic]. S3 cannot report free space: ask the operator and set [limits] scratch_budget_gb")
+            return (f"NOT CHECKED: [limits] scratch_budget_gb is not set. The plans need about {need:.1f} GB of scratch at "
+                    f"the peak for a {data_gb:.2f} GB dataset [arithmetic]. S3 cannot report free space, so nothing stops "
+                    f"a run from filling the bucket: set scratch_budget_gb to the bucket quota (see config.example.toml)")
         used = sum(sz for _, sz in s3mod.Scratch(cfg).list(cfg.scratch.prefix + "/", with_size=True)) / 1e9
         if used + need > budget:
             raise RuntimeError(f"scratch holds {used:.1f} GB and the plans need about {need:.0f} GB more at the peak "
