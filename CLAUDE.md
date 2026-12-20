@@ -46,8 +46,12 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 - Checksum or `x-amz-content-sha256` errors on PUT from an S3-compatible server: say so to the person; the client
   already sends checksums only when required.
 - DuckDB cannot install an extension: `pip install -e '.[offline-ext]'`.
-- A run was killed or the VM rebooted: `s3stress cleanup --tmp` shows what it left (private copies, catalogs,
-  unfinished multipart uploads); add `--yes` to remove them. It never touches the shared lake area or results.
+- A run was killed or the VM rebooted: `s3stress cleanup --tmp --run-id <id>` shows what that run left (private
+  copies, warp prefixes, catalogs); add `--yes` to remove them. It never touches the shared lake area or results.
+  Cleanup leaves alone anything touched in the last 6 hours (`--older-than`), because that is what a run in
+  progress looks like, here or on the other client. Use `--older-than 0` only for a run you know is dead, and
+  always with `--run-id`. Unscoped `cleanup --tmp` sweeps every run's leftovers that are old enough, and is the
+  only form that aborts unfinished multipart uploads.
 - Out of scratch space: `s3stress cleanup --tmp --yes`, then `s3stress cleanup --run-id <id> --yes` for a finished
   run's own objects; reduce `days` in the variant steps.
 - A bug in the harness: fix it in a branch with a test, keep the guard rails, and note the change in your summary
@@ -64,8 +68,13 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
   [docs/scenarios.md](docs/scenarios.md) and [docs/results.md](docs/results.md), and to the end-to-end test.
 - DuckLake maintenance (merge, expire, cleanup, flush) goes through `lake.ducklake_maintain`, which refuses shared
   variants: DuckLake deletes files registered with `ducklake_add_data_files` once they are merged and cleaned up,
-  and the shared files are read by every other layout. Do not call those functions any other way.
-- `raw.warp` owns warp's bucket, prefix and clearing flags. Never run warp by hand against these buckets: its
+  and the shared files are read by every other layout. It also refuses a private `tmp-` catalog that names any
+  file outside its own prefix (`layout.growth` builds such catalogs). Do not call those functions any other way.
+- A scenario that makes a private copy or prefix calls `lake.claim(sc, root)` right after clearing it, so cleanup
+  knows which run owns it.
+- No MD5 or SHA-1 anywhere, not even for names: the VM may run in FIPS mode, where they raise. Use SHA-256.
+- `raw.warp` owns warp's bucket, prefix and clearing flags; `extra_args` is an allowlist (`ALLOWED_EXTRA`), and a
+  flag is added to it only if it cannot change where warp writes or what it deletes. Never run warp by hand against these buckets: its
   default is to delete everything in the bucket.
 - Never run `CHECKPOINT` on an attached DuckLake inside a measurement: it triggers DuckLake maintenance and changes
   what is being measured.

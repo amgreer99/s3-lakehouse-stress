@@ -35,7 +35,7 @@ difference between them is metadata and planning cost only.
 | `hive` | Lists the bucket prefix, prunes by `date=`/`pkt=` in the path | The partitioning scheme, to add path predicates |
 | `hive_naive` | Same, without path predicates (opt in with `hive_naive = true`) | Nothing, and it pays for that |
 | `hive_direct` | No catalog and no walk of the tree: the client computes the directories from the key scheme (dates x channel, packet or group) and lists only those. On by default; `hive_direct = false` turns it off. Skips queries with no time range | The key scheme, the dates that exist, and which packet or group a channel belongs to |
-| `scheme` | **Fixed scheme, exact keys.** No catalog, no index, no LIST. Readers and writers share the naming rule, so the reader computes every object key from the query's channels and time range (`lake.scheme_keys`). Nothing is built for it. Skips queries with no time range | The naming rule, how the variant is cut, the dates that hold data, the ids that exist, and each channel's packet |
+| `scheme` | **Fixed scheme, exact keys.** No catalog, no index, no LIST. Per-query numbers are the best case: they assume the reader already holds the fixed facts in the last column. Loading them is timed once per connection in the `open` record (`scheme_setup_s`, `scheme_setup_requests`). Readers and writers share the naming rule, so the reader computes every object key from the query's channels and time range (`lake.scheme_keys`). Nothing is built for it. Skips queries with no time range | The naming rule, how the variant is cut, the dates that hold data, the ids that exist, and each channel's packet |
 | `index` | Reads one small Parquet file listing every data file with min/max statistics; no LIST | Where the index is |
 | `ducklake` | Asks a SQL catalog (a DuckDB file here) for files and statistics | The catalog location |
 | `iceberg` | Reads a pointer, then metadata files in the bucket (manifest list, manifests) | The pointer location |
@@ -218,8 +218,18 @@ with the catalogs.
 - **Live** files and bytes are what the table's current state names (the harness's own list for Hive, index and
   scheme; the catalog's file table for DuckLake; the current snapshot for Iceberg). **Left over** is everything else
   still in the bucket.
-- **Written / live** counts object bytes. **With catalog** adds the bytes the DuckLake catalog was made to write:
-  Postgres WAL across the policy, or the catalog file's peak size without Postgres.
+- **Written / live** counts data-file bytes. **With metadata** adds what each layout had to write besides data
+  (`metadata_bytes_written`): every rewrite of `_index.parquet` for the index, every marker PUT for the fixed
+  scheme, every metadata, manifest and pointer object for Iceberg, nothing for Hive, and for DuckLake what its
+  catalog wrote: Postgres WAL across the policy, or the catalog file's peak size without Postgres. The DuckLake
+  figure is not like-for-like with the others: WAL is the whole server's and includes full-page images
+  (limitation 21).
+- With a Postgres catalog, inline policies record `inline_state` rows before and after each flush of inlined rows,
+  after expire and cleanup, and at the end of the policy: `count(*)` of DuckLake's inlined tables, Postgres's
+  `n_live_tup`, `n_dead_tup` and `last_autovacuum`, and the tables' size. A manual `VACUUM` with the size read
+  again runs at the end of every inline policy, after all other numbers are recorded. `vacuum_probe = true` on a
+  step also vacuums after each flush and each cleanup; that changes what the step measures, so plans keep it in
+  its own step (`ingest.1min.vacuum`) to compare against the un-vacuumed `ingest.1min`.
 - Every policy that maintains also cleans up: DuckLake expires snapshots and cleans old files after a merge and
   after an inline flush alike; Iceberg expires snapshots and the harness deletes the data objects the table no
   longer names (PyIceberg has no orphan removal).
@@ -237,5 +247,7 @@ with the catalogs.
 Runs MinIO warp for one operation (`get`, `put`, `mixed`, `stat`, `list`, `delete`) at each `concurrent` level and
 records warp's own analysis per operation type (`tool = "warp"`). Parameters: `op`, `obj_size`, `objects`,
 `concurrent`, `duration`, `extra_args`. The wrapper always passes `--noclear` and a `--prefix` under the scratch
-prefix, refuses `extra_args` that could change the bucket, prefix or clearing, sends credentials through the
+prefix. `extra_args` is an allowlist: only the distribution, autoterm, random-size, range and analysis flags pass
+(`ALLOWED_EXTRA` in `warp.py`), in any spelling (`-flag`, `--flag`, `=value`); everything else, and any positional
+argument, is refused. It records the run as owner of its prefix so `cleanup` can sweep it after a kill, sends credentials through the
 environment, and deletes only its own prefix afterwards. Needs `[tools] warp`. Quiet window, like `raw.ramp`.

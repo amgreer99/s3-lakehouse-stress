@@ -60,13 +60,33 @@ Read this before drawing conclusions.
     whole date directories, which is the honest cost of that scheme, not a shortcut.
 20. **Catalog size in Postgres includes dead rows.** Sizes come from `pg_total_relation_size`, which does not
     shrink until vacuum runs. After inlined rows are flushed and snapshots expired, the catalog can look larger
-    than its live content. Whether and when DuckLake physically removes flushed inlined rows on Postgres was not
-    settled on the stand-in; compare "Metadata MB at end" with "peak" and with the WAL written before drawing a
-    conclusion about catalog growth under inlining.
-21. **Catalog bytes written is the whole Postgres server's WAL** over a policy, so anything else using that server
-    at the time is counted too. Without Postgres it is the catalog file's peak size, a weaker stand-in.
+    than its live content. To tell dead space from rows DuckLake never removed, inline policies record
+    `inline_state` rows (report: "Inlined rows inside Postgres"): the row count of the inlined tables, Postgres's
+    live and dead tuple counters, the last autovacuum, and the size before and after a manual `VACUUM`. Plain
+    `VACUUM` only returns space from the end of a table, so "no smaller after VACUUM" with zero rows left means
+    reusable free space, not growth. The tuple counters are Postgres's estimates and lag by about a second.
+    On the local stand-in (Postgres 16, a toy run of seconds, [measured], see the sample report): the inlined
+    tables held 0 rows straight after each flush, so DuckLake does delete flushed rows; the space left was dead
+    tuples that autovacuum had not reached in so short a run ("never"), and a manual `VACUUM` returned all of it
+    (inlined tables 10.7 MiB to 0, whole catalog 11.1 MiB to 0.4 MiB). Whether autovacuum keeps up at the real
+    flush rate on the real catalog host is what `ingest.1min` against `ingest.1min.vacuum` is there to show.
+21. **DuckLake's metadata bytes written is the whole Postgres server's WAL** over a policy, so anything else using
+    that server at the time is counted too, and WAL includes full-page images (the first change to a page after a
+    checkpoint logs the whole 8 kB page), which overstates logical bytes, most on short runs. Without Postgres it
+    is the catalog file's peak size, a lower bound. The other layouts are charged the exact bytes of the metadata
+    objects they PUT, so the DuckLake column is comparable in kind, not to the byte. Iceberg's local SQLite
+    catalog file is not counted.
 22. **The fixed scheme assumes every expected file exists.** A reader computes keys for every channel or packet in
     a time range; a channel with no data in a period would be a missing object and the query would fail. The
     synthetic set has no such gaps. A real deployment needs a rule for them (always write a file, or tolerate 404).
 23. **Scratch space cannot be measured.** S3 has no free-space call. Preflight compares an estimate of what the
     plans need [arithmetic] with `[limits] scratch_budget_gb`, which someone has to ask the operator for.
+24. **Cleanup's age rule relies on timestamps.** A private copy counts as in use if any of its objects, its catalog's
+    last snapshot or its local catalog file changed within `--older-than` (6 h by default). A run stuck for longer
+    than that inside one step that writes nothing would look dead; a step that long is not in the shipped plans.
+    Unfinished multipart uploads carry no owner, so only an unscoped `cleanup --tmp` aborts them, by their start
+    time. The stand-in reports a fixed start time for every upload, so that one rule is untested.
+25. **Child CPU is counted when the child is reaped.** CPU of a worker that exits between samples is kept through
+    the parent's reaped-children counters, which the kernel fills when the parent waits for the child. It then
+    appears in the sample after the wait, not at the moment it was used: step totals are right, the per-second
+    series can show it late.

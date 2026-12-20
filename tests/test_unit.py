@@ -111,3 +111,59 @@ def test_host_cpu_comes_from_cpu_time_differences():
 def test_scratch_need_is_about_twice_the_dataset():
     from s3stress.preflight import scratch_need_gb
     assert 190 < scratch_need_gb(100, 270) < 260
+
+
+def test_warp_extra_args_is_an_allowlist():
+    import pytest
+    from s3stress import s3 as s3mod
+    from s3stress.scenarios.warp import check_extra_args
+    assert check_extra_args(["--get-distrib", "50", "-autoterm", "--autoterm.dur=10s", "-analyze.dur", "1s"]) == \
+        ["--get-distrib=50", "--autoterm", "--autoterm.dur=10s", "--analyze.dur=1s"]
+    assert check_extra_args([]) == []
+    # every spelling of a flag the wrapper owns, and anything not on the list, is refused
+    for bad in (["--bucket", "other"], ["-bucket=other"], ["--bucket=other"], ["-bucket", "other"], ["--noprefix"],
+                ["-noprefix"], ["-noprefix=true"], ["--noclear=false"], ["-noclear"], ["--prefix=x"], ["-prefix", "x"],
+                ["--host=elsewhere:9000"], ["-access-key=k"], ["--list-existing"], ["--concurrent", "999"],
+                ["-duration=10h"], ["--benchdata=/etc/x"], ["--unknown-flag"], ["get"], ["s3://other/"],
+                ["--autoterm=true"], ["--get-distrib"], ["--get-distrib", "--bucket"], ["---bucket=x"], ["--", "-bucket=x"]):
+        with pytest.raises(s3mod.GuardError):
+            check_extra_args(bad)
+
+
+def test_sampler_keeps_cpu_of_children_that_exit_between_samples():
+    import subprocess
+    import sys
+    from s3stress.resources import Sampler
+    burn = "import time\nt = time.process_time()\nwhile time.process_time() - t < 0.4:\n    pass\n"
+    # One sample at the start and one at the end: every child below is born and gone between the two.
+    with Sampler(60, track_pg=False, children_only=True) as s:
+        for _ in range(2):
+            subprocess.run([sys.executable, "-c", burn], check=True)
+    assert 0.7 < s.summary()["cpu_s"] < 3.0
+
+
+def test_no_md5_or_sha1_so_fips_mode_works(monkeypatch):
+    import hashlib
+    import pathlib
+    import re
+    from s3stress import lake
+
+    def refuse(*a, **k):
+        raise ValueError("[digital envelope routines] unsupported (FIPS)")
+    monkeypatch.setattr(hashlib, "md5", refuse)
+    monkeypatch.setattr(hashlib, "sha1", refuse)
+    name = lake.ducklake_schema("tmp-run-ingest-ducklake-inline")
+    assert re.fullmatch(r"s3s_[0-9a-f]{8}_tmp_run_ingest_ducklake_inline", name), name
+    assert lake.ducklake_schema("base") != lake.ducklake_schema("Base")
+    src = pathlib.Path(lake.__file__).parent
+    hits = [f"{f.name}: {line.strip()}" for f in src.rglob("*.py") for line in f.read_text().splitlines()
+            if re.search(r"\b(md5|sha1)\b", line) and not line.lstrip().startswith("#")]
+    assert not hits, hits
+
+
+def test_cleanup_age_parsing():
+    import pytest
+    from s3stress.cleanup import parse_age
+    assert parse_age("6h") == 21600 and parse_age("30m") == 1800 and parse_age("2d") == 172800 and parse_age("0") == 0
+    with pytest.raises(ValueError):
+        parse_age("soon")

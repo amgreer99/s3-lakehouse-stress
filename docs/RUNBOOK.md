@@ -161,11 +161,19 @@ client.
 ## 6. Cleanup
 
 ```bash
-s3stress cleanup --tmp                     # after a crash or kill: private copies, catalogs, unfinished uploads
+s3stress cleanup --tmp --run-id <id>       # after a crash or kill: that run's private copies, warp prefixes, catalogs
+s3stress cleanup --tmp                     # every run's leftovers, plus unfinished multipart uploads
 s3stress cleanup --run-id <id>             # one run's own objects and private copies; add --yes to delete
 s3stress cleanup --lake                    # the staged dataset copy, variants and layouts
 s3stress cleanup --all --yes               # everything under the scratch prefix
 ```
+
+`--tmp` and `--run-id` leave alone anything that was active in the last 6 hours, so they cannot pull the files out
+from under a run that is still going on this machine or the other one. `--older-than 2h` changes the threshold and
+`--older-than 0` turns it off: use that only with `--run-id`, for a run you know is dead. Each private copy records
+the run that made it (`_owner.json`, and a comment on its Postgres schema), so `--run-id a` never matches run
+`a-2`. Leftovers with no owner record are removed only by an unscoped `--tmp`. The output lists what was left
+alone and why.
 
 `cleanup` only ever touches the scratch prefix. The dataset in the source bucket is never deleted by this tool;
 remove `s3://<source bucket>/<prefix>/datasets/<name>/` by hand when it is no longer wanted.

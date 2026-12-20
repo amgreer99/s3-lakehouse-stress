@@ -109,7 +109,9 @@ def test_generate_then_run(cfg, tmp_path):
     assert again["rows"] == m["rows"] and again["files"] == m["files"]
     src_before = sorted(s3mod.list_keys(s3mod.source_reader(cfg), cfg.source.bucket, "", with_size=True))
 
-    assert preflight(cfg, log=lambda *_: None)
+    lines = []
+    assert preflight(cfg, log=lines.append)
+    assert [l for l in lines if "WARN" in l and "scratch_budget_gb is not set" in l]      # unset budget warns, loudly
     plan = tmp_path / "e2e.toml"
     plan.write_text(PLAN)
     run, failed = run_plan(cfg, str(plan), run_id="e2e")
@@ -180,8 +182,37 @@ def test_generate_then_run(cfg, tmp_path):
                                 {f["gid"]: f["pkt"] for f in fs if f.get("pkt") is not None}, everything)
         assert sorted(keys) == sorted(f["key"] for f in fs), v
     import pytest
+    from s3stress import duck
+    base_keys = sorted(f["key"] for d in lake.variant_days(sc_, "base") for f in d["files"])
+    gcon = duck.connect(cfg, extensions=("httpfs", "ducklake"))
     with pytest.raises(s3mod.GuardError):                                  # DuckLake maintenance never touches shared files
-        lake.ducklake_maintain(None, "base", "cleanup")
+        lake.ducklake_maintain(gcon, cfg, sc_, "base", "cleanup")
+    # A private catalog that registers SHARED files, exactly what layout.growth builds: the name says tmp-, the files
+    # are everyone's. The guard looks at the files, so every maintenance call is refused and the files stay.
+    shared = "tmp-e2e-growth-ducklake-base"
+    lake.ducklake_drop(cfg, shared, gcon)
+    lake.attach_ducklake(gcon, cfg, sc_, shared)
+    urls = [f"s3://{sc_.bucket}/{k}" for k in base_keys]
+    gcon.execute(f"CREATE TABLE lake.telemetry AS SELECT {lake.COLUMNS} FROM read_parquet('{urls[0]}') LIMIT 0")
+    gcon.execute("CALL ducklake_add_data_files('lake', 'telemetry', [" + ", ".join(f"'{u}'" for u in urls) + "])")
+    assert lake.ducklake_foreign_files(gcon, cfg, sc_, shared)[0] == len(urls)
+    for what in lake.DUCKLAKE_MAINTENANCE:
+        with pytest.raises(s3mod.GuardError, match="outside its own prefix"):
+            lake.ducklake_maintain(gcon, cfg, sc_, shared, what)
+    gcon.close()
+    lake.ducklake_drop(cfg, shared)
+    have = set(s3mod.list_keys(sc_.cl, sc_.bucket, lake.vroot(sc_, "base") + "/"))
+    assert set(base_keys) <= have                                          # growth and the guard test left base whole
+
+    # every layout is charged for the metadata it had to write, not only DuckLake
+    for pol in ("index:compact", "scheme:compact", "iceberg:none", "iceberg:compact", "ducklake:compact"):
+        assert ing[pol]["metadata_bytes_written"] > 0 and ing[pol]["metadata_bytes_written_how"], pol
+        assert ing[pol]["write_amplification_total"] > ing[pol]["write_amplification"], pol
+    assert ing["hive:none"]["metadata_bytes_written"] == 0
+    assert ing["index:compact"]["metadata_bytes_written"] > ing["index:compact"]["metadata_peak_bytes"]   # rewritten each flush
+    # the fixed scheme's setup (loading its fixed facts) is timed, in the open record, not hidden before the clock
+    so = [r for r in recs if r["op"] == "open" and r["layout"] == "scheme"]
+    assert so and all(r["scheme_setup_s"] > 0 and r["open_s"] >= r["scheme_setup_s"] and r["scheme_setup_requests"] >= 2 for r in so)
 
     # The test steps never write to the source bucket, and leave nothing outside the scratch prefix.
     assert sorted(s3mod.list_keys(s3mod.source_reader(cfg), cfg.source.bucket, "", with_size=True)) == src_before
@@ -196,19 +227,39 @@ def test_generate_then_run(cfg, tmp_path):
     assert os.path.getsize(os.path.join(cfg.results_dir, "e2e", "report.html")) > 5000
 
     from s3stress.cli import main
-    # a killed run's leftovers: a private copy, a local catalog file and an unfinished multipart upload
+    # a killed run's leftovers: a private copy, a local catalog file and an unfinished multipart upload (no owner
+    # record: written before ownership existed, or the run died before writing one)
     sc.put("s3stress/lake/tmp-dead-run-compact-hive/telemetry/x.parquet", b"x")
-    sc.cl.create_multipart_upload(Bucket=sc.bucket, Key="s3stress/lake/tmp-dead-run-compact-hive/big.parquet")
     stale = os.path.join(cfg.work_dir, "catalogs", "tmp-dead-run-compact-ducklake.ducklake")
     open(stale, "w").close()
-    n_before = len(s3mod.list_keys(sc.cl, sc.bucket, ""))
-    assert main(["--config", cfg.path, "cleanup", "--tmp"]) == 0           # without --yes nothing is deleted
-    assert len(s3mod.list_keys(sc.cl, sc.bucket, "")) == n_before and os.path.exists(stale)
+    # two runs whose ids share a prefix ("a" and "a-2"), each with a private copy; run "a" also has a warp prefix
+    own = lambda rid: json.dumps(dict(run_id=rid, created="2026-01-01T00:00:00Z"))      # noqa: E731
+    for name, rid in (("lake/tmp-a-compact-hive", "a"), ("lake/tmp-a-2-compact-hive", "a-2"), ("warp/a-warp.mixed", "a")):
+        sc.put(f"s3stress/{name}/_owner.json", own(rid))
+        sc.put(f"s3stress/{name}/data/x.parquet", b"x")
+    count = lambda: len(s3mod.list_keys(sc.cl, sc.bucket, ""))                          # noqa: E731
+    tmp_names = lambda: sorted({k.split("/")[2] for k in s3mod.list_keys(sc.cl, sc.bucket, "")           # noqa: E731
+                                if k.startswith(("s3stress/lake/tmp-", "s3stress/warp/"))})
+    n_before = count()
+    assert main(["--config", cfg.path, "cleanup", "--tmp", "--older-than", "0"]) == 0   # without --yes nothing is deleted
+    assert count() == n_before and os.path.exists(stale)
+    # Default age (6h): all of this was touched seconds ago, like a run in progress. Nothing may go.
     assert main(["--config", cfg.path, "cleanup", "--tmp", "--yes"]) == 0
+    assert main(["--config", cfg.path, "cleanup", "--run-id", "a", "--tmp", "--yes"]) == 0
+    assert count() == n_before and os.path.exists(stale)
+    # (The stand-in reports every multipart upload as started in 2010, so the age rule for uploads cannot be tested
+    # here; the upload is created only now.)
+    sc.cl.create_multipart_upload(Bucket=sc.bucket, Key="s3stress/lake/tmp-dead-run-compact-hive/big.parquet")
+    # Scoped to run "a", age check off: exactly a's copy and a's warp prefix. Not "a-2", not the unowned leftovers.
+    assert main(["--config", cfg.path, "cleanup", "--run-id", "a", "--tmp", "--older-than", "0", "--yes"]) == 0
+    assert tmp_names() == ["tmp-a-2-compact-hive", "tmp-dead-run-compact-hive"] and os.path.exists(stale)
+    assert len(sc.cl.list_multipart_uploads(Bucket=sc.bucket).get("Uploads", [])) == 1
+    # Unscoped, age check off: everything private goes, the shared lake area stays.
+    assert main(["--config", cfg.path, "cleanup", "--tmp", "--older-than", "0", "--yes"]) == 0
     left = s3mod.list_keys(sc.cl, sc.bucket, "")
-    assert len(left) == n_before - 1 and not [k for k in left if "/lake/tmp-" in k] and not os.path.exists(stale)
+    assert tmp_names() == [] and not os.path.exists(stale)
     assert not sc.cl.list_multipart_uploads(Bucket=sc.bucket).get("Uploads")
-    assert [k for k in left if "/lake/base/" in k]                         # shared data untouched
+    assert set(base_keys) <= set(left)                                     # shared data untouched
 
     # cleanup --all stays inside the scratch prefix
     assert main(["--config", cfg.path, "cleanup", "--all", "--yes"]) == 0
