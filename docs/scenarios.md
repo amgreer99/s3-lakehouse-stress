@@ -35,6 +35,7 @@ difference between them is metadata and planning cost only.
 | `hive` | Lists the bucket prefix, prunes by `date=`/`pkt=` in the path | The partitioning scheme, to add path predicates |
 | `hive_naive` | Same, without path predicates (opt in with `hive_naive = true`) | Nothing, and it pays for that |
 | `hive_direct` | No catalog and no walk of the tree: the client computes the directories from the key scheme (dates x channel, packet or group) and lists only those. On by default; `hive_direct = false` turns it off. Skips queries with no time range | The key scheme, the dates that exist, and which packet or group a channel belongs to |
+| `scheme` | **Fixed scheme, exact keys.** No catalog, no index, no LIST. Readers and writers share the naming rule, so the reader computes every object key from the query's channels and time range (`lake.scheme_keys`). Nothing is built for it. Skips queries with no time range | The naming rule, how the variant is cut, the dates that hold data, the ids that exist, and each channel's packet |
 | `index` | Reads one small Parquet file listing every data file with min/max statistics; no LIST | Where the index is |
 | `ducklake` | Asks a SQL catalog (a DuckDB file here) for files and statistics | The catalog location |
 | `iceberg` | Reads a pointer, then metadata files in the bucket (manifest list, manifests) | The pointer location |
@@ -198,3 +199,43 @@ Postgres schema's tables and indexes, with row counts of its file and statistics
 metadata object. It writes only private metadata under `lake/tmp-<run id>-growth-...`, deleted afterwards; data
 files and the built layouts are untouched. The report charts size against days per strategy and extends the
 measured daily growth to a year, labelled [arithmetic].
+
+## The fixed scheme in the ingest test
+
+`scheme:compact` is the no-catalog design with writers and readers built around one naming rule:
+
+- a flush writes `.../pkt=P/part-<flush number>.parquet`; compaction writes `.../pkt=P/compacted-<window end>.parquet`;
+- one small object, `_compacted.json`, says how many flushes have been compacted. Writing it is the commit;
+- a reader GETs the marker, then computes the exact keys: compacted files up to the marker, flush files after it;
+- replaced flush files are deleted one compaction cycle later, so a reader that fetched the old marker still finds
+  them. They show as "left over" in the report, which is the price of that safety.
+
+It issues no LIST at any point. Compare it with `hive:compact` (same files, found by listing, deleted at once) and
+with the catalogs.
+
+## How the ingest numbers are counted
+
+- **Live** files and bytes are what the table's current state names (the harness's own list for Hive, index and
+  scheme; the catalog's file table for DuckLake; the current snapshot for Iceberg). **Left over** is everything else
+  still in the bucket.
+- **Written / live** counts object bytes. **With catalog** adds the bytes the DuckLake catalog was made to write:
+  Postgres WAL across the policy, or the catalog file's peak size without Postgres.
+- Every policy that maintains also cleans up: DuckLake expires snapshots and cleans old files after a merge and
+  after an inline flush alike; Iceberg expires snapshots and the harness deletes the data objects the table no
+  longer names (PyIceberg has no orphan removal).
+- Inline policies are **skipped** unless `[catalog] ducklake_postgres` is set, because with a local catalog file
+  inlined rows never cross a network. `allow_local_catalog = true` on the step runs them anyway; the report then
+  carries a warning. A skipped policy is listed in the report's "Read first" box.
+- DuckLake's inlining limit is per insert and inclusive (measured: 100 rows inlined at a limit of 100, 101 rows
+  written whole to a Parquet file, no cumulative cap). The harness sets it to four flushes' worth and records
+  `rows_per_flush` and `inline_row_limit`, so a run where a flush exceeded the limit is visible.
+- `phase_resources` rows total wall time, client CPU, Postgres CPU and network bytes for the commit, maintenance and
+  probe phases of each policy.
+
+## `raw.warp` (optional)
+
+Runs MinIO warp for one operation (`get`, `put`, `mixed`, `stat`, `list`, `delete`) at each `concurrent` level and
+records warp's own analysis per operation type (`tool = "warp"`). Parameters: `op`, `obj_size`, `objects`,
+`concurrent`, `duration`, `extra_args`. The wrapper always passes `--noclear` and a `--prefix` under the scratch
+prefix, refuses `extra_args` that could change the bucket, prefix or clearing, sends credentials through the
+environment, and deletes only its own prefix afterwards. Needs `[tools] warp`. Quiet window, like `raw.ramp`.

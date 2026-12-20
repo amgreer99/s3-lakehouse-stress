@@ -98,11 +98,24 @@ A shorter first pass that still shows every curve: in `02-layouts-build.toml` se
 delete the `f.1min` and `s.ch_day` steps (and `1min_pkt` and `ch_day` from the variant lists in 02, 03 and 04).
 
 The Postgres catalog: a database on any server the VM can reach is enough (`createdb lakecat`). Each variant's
-catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. If
-Postgres runs on the VM itself, the harness records its CPU seconds and memory with every step (it finds the
-processes by name) and the report shows them. If it runs on another server, the harness sees only the catalog's
-size; record that server's CPU, memory and `pg_stat_statements` yourself during `05-ingest.toml` and `06-scaling.toml`.
-For sizing the catalog server, running Postgres on the VM is the simpler choice.
+catalog lives in its own schema named `s3s_...`; private test catalogs are dropped when their step ends. Every
+step records what Postgres reports about itself (WAL written, commits, rows), wherever it runs. For statement time
+too, install `pg_stat_statements` (`shared_preload_libraries = 'pg_stat_statements'` in postgresql.conf, restart,
+then `CREATE EXTENSION pg_stat_statements;` in the database). If Postgres runs on the VM itself, its CPU seconds
+and memory are recorded as well (the harness finds the processes by name), which makes the VM the simpler place
+to run it for sizing. Keep other work off that Postgres during a run: WAL is counted for the whole server.
+`05-ingest.toml` skips the inlining policies without a Postgres catalog and says so in the report.
+
+Space: ask the storage operator how much the scratch prefix may hold and set `[limits] scratch_budget_gb`.
+`s3stress preflight` then checks the plans' need against it; without it preflight prints the estimate and says it
+could not check. Each step also refuses to start with less than `[limits] work_dir_min_free_gb` of local disk.
+
+An independent record of the VM (optional): `scripts/pcp_record.sh start` before the plans and `stop` after
+records CPU, memory, disk, network and per-process figures with Performance Co-Pilot, which ships with RHEL 9. The
+script is untested by its author; check its commands on the VM first.
+
+A second opinion on raw S3 (optional, quiet window): install MinIO warp, set `[tools] warp`, and run
+`plans/07-warp.toml`. Only ever run warp through that plan.
 
 Resource use: every step is sampled once a second (`[limits] sample_interval_s`). Keep other work off the VM
 during a run, because host-wide CPU, network and disk counters include everything on the machine.
@@ -148,7 +161,8 @@ client.
 ## 6. Cleanup
 
 ```bash
-s3stress cleanup --run-id <id>             # shows what would go; add --yes to delete one run's leftovers
+s3stress cleanup --tmp                     # after a crash or kill: private copies, catalogs, unfinished uploads
+s3stress cleanup --run-id <id>             # one run's own objects and private copies; add --yes to delete
 s3stress cleanup --lake                    # the staged dataset copy, variants and layouts
 s3stress cleanup --all --yes               # everything under the scratch prefix
 ```

@@ -21,7 +21,7 @@ def scratch_need_gb(dataset_gb, days=270):
     four 3-day small-file variants (about 1.6x their share on average), then 20 % for maintenance peaks, where a
     compaction briefly holds old and new files together."""
     per_day = dataset_gb / max(1, days)
-    return (dataset_gb + 7 * 30 * per_day * 1.2 + 4 * 3 * per_day * 1.6) * 1.2
+    return (dataset_gb + 7 * min(30, days) * per_day * 1.2 + 4 * min(3, days) * per_day * 1.6) * 1.2
 
 
 def preflight(cfg, log=print):
@@ -31,7 +31,8 @@ def preflight(cfg, log=print):
         nonlocal ok
         try:
             detail = fn()
-            log(f"  PASS  {name}" + (f": {detail}" if detail else ""))
+            tag = "WARN" if str(detail or "").startswith("NOT CHECKED") else "PASS"     # a warning does not fail preflight
+            log(f"  {tag}  {name}" + (f": {detail}" if detail else ""))
             return True
         except Exception as e:
             ok = False
@@ -123,7 +124,7 @@ def preflight(cfg, log=print):
         need = scratch_need_gb(data_gb, int(man.get("days") or 270))
         budget = float(cfg.limits.get("scratch_budget_gb", 0))
         if not budget:
-            return (f"NOT CHECKED. The plans need about {need:.0f} GB of scratch at the peak for a {data_gb:.1f} GB dataset "
+            return (f"NOT CHECKED. The plans need about {need:.1f} GB of scratch at the peak for a {data_gb:.2f} GB dataset "
                     f"[arithmetic]. S3 cannot report free space: ask the operator and set [limits] scratch_budget_gb")
         used = sum(sz for _, sz in s3mod.Scratch(cfg).list(cfg.scratch.prefix + "/", with_size=True)) / 1e9
         if used + need > budget:

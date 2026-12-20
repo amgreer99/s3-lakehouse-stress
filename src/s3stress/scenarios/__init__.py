@@ -12,5 +12,5 @@ def scenario(name, doc):
 
 
 def load_all():
-    from . import raw, layouts, maintenance, ingest, scaling   # noqa: F401  (importing registers them)
+    from . import raw, layouts, maintenance, ingest, scaling, warp   # noqa: F401  (importing registers them)
     return REGISTRY

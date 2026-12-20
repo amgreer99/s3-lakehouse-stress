@@ -52,6 +52,7 @@ Then follow [docs/RUNBOOK.md](docs/RUNBOOK.md) for the real plans.
 | `plans/03-layouts-query.toml` | Query every layout over every variant. **Read only: run it from the VM and from a laptop** | built lake | no |
 | `plans/04-maintenance.toml` | One-off compaction with a live reader; thousands of small commits | built lake | no (private copies, deleted) |
 | `plans/05-ingest.toml` | Ingest policies: never compact, compact on a schedule, DuckLake inlining | built lake | no (private copies, deleted) |
+| `plans/07-warp.toml` | Optional: the raw S3 questions again with MinIO warp, as an independent cross-check | no | no (its own prefix, deleted) |
 | `plans/06-scaling.toml` | Sizing: catalog size per day of data under each strategy; throughput, CPU and memory with 1 to 16 query workers | built lake | no (private metadata, deleted) |
 
 Every step of every plan also records what it cost the client machine (CPU seconds, cores busy, peak memory,

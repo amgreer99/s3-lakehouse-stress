@@ -22,18 +22,22 @@ Read this before drawing conclusions.
    100 GB of real telemetry would, so query tests are harder than reality per byte stored.
 7. **One client machine.** The load generator is one host. If `raw.ramp` flattens with the client near 100 % CPU,
    the storage ceiling was not reached; that needs several clients, which this version does not coordinate.
-8. **`warp` is not integrated.** It clears the bucket it is pointed at, which is not safe next to the lake area.
-   Use it by hand against a dedicated empty bucket if a second opinion is wanted.
+8. **`warp` is optional and only runs through the wrapper** (`raw.warp`, `plans/07-warp.toml`). On its own it
+   deletes everything in the bucket it is pointed at; the wrapper confines it to a prefix and was checked on the
+   local stand-in only. Never run warp by hand against these buckets. The built-in load generator is Python, so
+   at high parallelism it may be the limit before the storage is: where the two disagree, trust warp.
 9. **The `ops` profile caps DuckDB threads and memory and pins CPU cores on Linux.** It does not cap network
    bandwidth, and core pinning is unavailable on macOS.
 10. **Session tokens are read once.** Temporary credentials that expire mid-run will fail the remaining steps.
 11. **`q7_count_all` on the index layout** opens every file footer, although the index already holds row counts. It
     shows the cost of a generic reader, not the best an index-aware client could do.
 12. **Resources are measured on the client machine only.** Every step records this machine's CPU, memory, network
-    and disk, and the CPU and memory of Postgres processes if the catalog server runs on the same machine. A
-    Postgres on another server and the storage hardware itself are not seen: that needs monitoring on those
-    machines (for example `pg_stat_statements`, host metrics, the storage system's own telemetry), lined up with
-    run timestamps. Host-wide counters include anything else running on the machine. Peaks shorter than the
+    and disk, and the CPU and memory of Postgres processes if the catalog server runs on the same machine. For
+    a Postgres on another server the harness still records what the server reports about itself (WAL bytes,
+    commits, rows, and statement time when `pg_stat_statements` is installed), but not its CPU or memory. The
+    storage hardware is not seen at all: that needs the storage system's own telemetry, lined up with run
+    timestamps. `scripts/pcp_record.sh` records the whole VM with Performance Co-Pilot as an independent check; it
+    has not been tested by the author. Network figures leave loopback out. Host-wide counters include anything else running on the machine. Peaks shorter than the
     one-second sampling period can be missed; totals (CPU seconds, bytes) are exact. A query's `cpu_s` comes from
     the operating system's process clock, which ticks in 10 ms steps, so it is coarse for queries under ~50 ms.
 13. **Compaction policies are single-tier.** `maint.ingest` compacts each window once into one file per packet. It
@@ -54,3 +58,15 @@ Read this before drawing conclusions.
     because file names inside a directory are not predictable once files roll by size. A system with fully
     predictable object names would save those LISTs too. For a query with no channel or packet filter it globs
     whole date directories, which is the honest cost of that scheme, not a shortcut.
+20. **Catalog size in Postgres includes dead rows.** Sizes come from `pg_total_relation_size`, which does not
+    shrink until vacuum runs. After inlined rows are flushed and snapshots expired, the catalog can look larger
+    than its live content. Whether and when DuckLake physically removes flushed inlined rows on Postgres was not
+    settled on the stand-in; compare "Metadata MB at end" with "peak" and with the WAL written before drawing a
+    conclusion about catalog growth under inlining.
+21. **Catalog bytes written is the whole Postgres server's WAL** over a policy, so anything else using that server
+    at the time is counted too. Without Postgres it is the catalog file's peak size, a weaker stand-in.
+22. **The fixed scheme assumes every expected file exists.** A reader computes keys for every channel or packet in
+    a time range; a channel with no data in a period would be a missing object and the query would fail. The
+    synthetic set has no such gaps. A real deployment needs a rule for them (always write a file, or tolerate 404).
+23. **Scratch space cannot be measured.** S3 has no free-space call. Preflight compares an estimate of what the
+    plans need [arithmetic] with `[limits] scratch_budget_gb`, which someone has to ask the operator for.

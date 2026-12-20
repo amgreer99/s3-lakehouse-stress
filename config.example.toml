@@ -58,3 +58,6 @@ work_dir_min_free_gb = 5        # a step refuses to start with less free local d
 scratch_budget_gb = 0           # space the storage operator allows under the scratch prefix. S3 cannot report free
                                 # space, so ask them; 0 means "not told" and preflight says it could not check
 plateau_gain = 0.05
+
+[tools]
+warp = ""                       # path to MinIO warp, for the optional raw.warp cross-check (plans/07-warp.toml)

@@ -32,7 +32,7 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
    failure wants `ca_bundle`, never `verify_tls = false` unless the person says so.
 4. `s3stress run plans/smoke.toml`, `s3stress report <id>`, and read the report yourself before going on.
 5. `s3stress generate` (full), then the plans in order: `01-raw` (quiet window), `02-layouts-build`,
-   `03-layouts-query`, `04-maintenance`, `05-ingest`, `06-scaling`. Use `tmux`; resume with `--run-id`.
+   `03-layouts-query`, `04-maintenance`, `05-ingest`, `06-scaling`, and optionally `07-warp` (quiet window, like `01-raw`). Use `tmux`; resume with `--run-id`.
 6. `s3stress report` each run, `s3stress publish` each run, and hand the person the report files with a short
    summary.
 7. Ask before `s3stress cleanup --lake` or `--all`: a laptop comparison may still need the lake area.
@@ -46,8 +46,10 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 - Checksum or `x-amz-content-sha256` errors on PUT from an S3-compatible server: say so to the person; the client
   already sends checksums only when required.
 - DuckDB cannot install an extension: `pip install -e '.[offline-ext]'`.
-- Out of scratch space: `s3stress cleanup --run-id <id> --yes` removes that run's leftovers; reduce `days` in the
-  variant steps.
+- A run was killed or the VM rebooted: `s3stress cleanup --tmp` shows what it left (private copies, catalogs,
+  unfinished multipart uploads); add `--yes` to remove them. It never touches the shared lake area or results.
+- Out of scratch space: `s3stress cleanup --tmp --yes`, then `s3stress cleanup --run-id <id> --yes` for a finished
+  run's own objects; reduce `days` in the variant steps.
 - A bug in the harness: fix it in a branch with a test, keep the guard rails, and note the change in your summary
   because it affects comparability with earlier runs.
 
@@ -56,9 +58,15 @@ tool; [docs/RUNBOOK.md](docs/RUNBOOK.md) is the procedure. Read it fully before 
 - Layout: `src/s3stress/` has `config.py`, `s3.py` (guarded access), `load.py` (load generator), `generate.py` and
   `dataset.py` (step 1), `lake.py` (staging, variants, layout builders, readers), `queries.py`, `duck.py` (DuckDB
   connection and request counting), `resources.py` (CPU, memory, disk and network sampling), `scenarios/` (`raw.py`, `layouts.py`, `maintenance.py`, `ingest.py`, `scaling.py`), `runner.py`,
-  `results.py`, `report.py`, `preflight.py`, `cli.py`.
+  `results.py`, `report.py`, `preflight.py`, `cleanup.py`, `pgstats.py` (Postgres's own statistics per step), `cli.py`.
+  Scenarios also include `warp.py` (guarded wrapper around MinIO warp).
 - A new scenario is a function decorated with `@scenario(name, question)` that calls `run.record(...)`. Add it to
   [docs/scenarios.md](docs/scenarios.md) and [docs/results.md](docs/results.md), and to the end-to-end test.
+- DuckLake maintenance (merge, expire, cleanup, flush) goes through `lake.ducklake_maintain`, which refuses shared
+  variants: DuckLake deletes files registered with `ducklake_add_data_files` once they are merged and cleaned up,
+  and the shared files are read by every other layout. Do not call those functions any other way.
+- `raw.warp` owns warp's bucket, prefix and clearing flags. Never run warp by hand against these buckets: its
+  default is to delete everything in the bucket.
 - Never run `CHECKPOINT` on an attached DuckLake inside a measurement: it triggers DuckLake maintenance and changes
   what is being measured.
 - This study turns DuckLake inlining on in `maint.ingest` on purpose, in private tables. Do not carry that into the

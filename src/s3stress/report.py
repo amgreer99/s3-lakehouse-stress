@@ -18,7 +18,7 @@ COLORS = {"hive": "#257de0", "index": "#f47230", "ducklake": "#00b894", "iceberg
 POLICY_COLORS = {"hive:none": "#257de0", "hive:compact": "#f47230", "index:compact": "#00b894", "ducklake:none": "#f2a600",
                  "ducklake:compact": "#ee7fac", "ducklake:inline": "#008a17", "iceberg:none": "#6a4ce2",
                  "iceberg:compact": "#ec4647"}
-POLICY_EXTRA = {"ducklake:inline_part": "#8a8a8a"}      # outside the default set; neutral, so the eight hues stay fixed
+POLICY_EXTRA = {"scheme:compact": "#191919", "scheme:none": "#c2c2c2", "ducklake:inline_part": "#8a8a8a"}      # outside the default set; neutral, so the eight hues stay fixed
 COLORS.update(POLICY_COLORS)
 COLORS.update(POLICY_EXTRA)
 ORDER = list(POLICY_COLORS) + list(POLICY_EXTRA) + ["hive", "index", "ducklake", "iceberg", "scheme", "hive_naive", "hive_direct", "put", "get", "mixed", "range", "flat", "nested"]
@@ -267,6 +267,8 @@ def report(cfg, run_ids, out=None):
         problems.append(f"Run {rid}: layouts returned DIFFERENT answers for {qq} on {v}. Ignore timings for that query.")
     for rid, n in q("SELECT run_id, count(*) FROM r WHERE error IS NOT NULL GROUP BY 1", ["error"]):
         problems.append(f"Run {rid}: {n} measurement(s) ended in an error (see the errors table at the end).")
+    for rid, lay, pol in q("SELECT DISTINCT run_id, layout, policy FROM r WHERE op = 'skipped'", ["policy"]):
+        problems.append(f"Run {rid}: ingest policy {lay}:{pol} was SKIPPED because no Postgres catalog is configured.")
     for rid, n in q("SELECT run_id, count(*) FROM r WHERE op = 'stop' GROUP BY 1"):
         problems.append(f"Run {rid}: {n} load sweep(s) stopped early (error limit or throughput plateau); see the notes.")
     if problems:
@@ -321,6 +323,17 @@ def report(cfg, run_ids, out=None):
                     table(["Op", "Size", "Parallel", "Ops/s", "MiB/s", "p50 ms", "p99 ms", "Max ms", "Errors %", "Client CPU %"],
                           [[r_[1], _size(r_[2]), r_[3], _n(r_[4]), _n(r_[5]), _n(r_[6]), _n(r_[7]), _n(r_[8]),
                             _n((r_[9] or 0) * 100, 2), _n(r_[10], 0) + ("*" if r_[11] else "")] for r_ in rr])
+
+        rows = q(f"""SELECT warp_op, op, concurrency, object_size, ops_per_s, mib_per_s, p50_ms, p99_ms, max_ms, ttfb_p50_ms, n_errors
+                     FROM r WHERE {W} AND tool = 'warp' ORDER BY step, warp_op, concurrency, op""", ["tool", "warp_op"])
+        if rows:
+            h2("Raw S3 cross-check with warp", "Does an independent load tool see the same throughput and latency as the built-in one?")
+            note("MinIO warp, confined to the scratch prefix. Compare with the built-in generator at the same object size "
+                 "and parallelism above. Agreement means the numbers are the storage's. If warp is clearly faster at high "
+                 "parallelism, the built-in generator was the limit there and warp's figure is the one to use.")
+            table(["warp run", "Operation", "Parallel", "Object size", "Ops/s", "MiB/s", "p50 ms", "p99 ms", "Max ms", "First byte p50 ms", "Errors"],
+                  [[a_, b_[5:], c_, _size(d_) if d_ else "", _n(e_), _n(f_), _n(g_), _n(h_), _n(i_), _n(j_), _n(k_, 0)]
+                   for a_, b_, c_, d_, e_, f_, g_, h_, i_, j_, k_ in rows])
 
         rows = q(f"""SELECT shape, n_keys, median(duration_s), median(keys_per_s), median(ms_per_page) FROM r
                      WHERE {W} AND op = 'list_all' GROUP BY 1, 2 ORDER BY 1, 2""", ["keys_per_s"])
@@ -488,13 +501,31 @@ def report(cfg, run_ids, out=None):
                     line_chart("Bytes written to S3 so far", {k: [(r_[1], max(r_[4] or 0, 1) / 1e6) for r_ in st if r_[0] == k] for k in pols},
                                "flushes so far", "MB")])
             sm = q(f"""SELECT layout || ':' || policy, flushes, commit_p50_ms, commit_p99_ms, maint_total_s, final_data_files,
-                              bytes_written / 1e6, final_data_bytes / 1e6, write_amplification, metadata_bytes / 1e6, total_s
-                       FROM r WHERE {W} AND op = 'ingest_summary'""", ["write_amplification"])
+                              bytes_written / 1e6, final_data_bytes / 1e6, write_amplification, metadata_bytes / 1e6, total_s,
+                              leftover_files, leftover_bytes / 1e6, catalog_bytes_written / 1e6, write_amplification_total,
+                              metadata_peak_bytes / 1e6, catalog_bytes_written_how
+                       FROM r WHERE {W} AND op = 'ingest_summary'""", ["write_amplification", "leftover_files", "catalog_bytes_written"])
             sm.sort(key=lambda r_: ORDER.index(r_[0]) if r_[0] in ORDER else 99)
-            table(["Layout:policy", "Flushes", "Commit p50 ms", "Commit p99 ms", "Maintenance s", "Data files at end", "MB written",
-                   "MB kept", "Written / kept", "Metadata MB", "Total s"],
-                  [[a, b, _n(c), _n(d), _n(e, 1), _n(f), _n(g, 2), _n(h, 2), _n(i, 2) + "x" if i else "", _n(j, 3), _n(k, 1)]
-                   for a, b, c, d, e, f, g, h, i, j, k in sm])
+            note("Live = files the table's current state names. Left over = objects still in the bucket that no reader "
+                 "needs (for the fixed scheme, one cycle of replaced files kept on purpose so a reader mid-query still "
+                 "finds them). Written / live counts object bytes only; 'with catalog' adds what the DuckLake catalog "
+                 "was made to write, which is where inlining pays.")
+            table(["Layout:policy", "Flushes", "Commit p50 ms", "Commit p99 ms", "Maintenance s", "Live files", "Left-over files",
+                   "MB written", "MB live", "MB left over", "Written / live", "Catalog MB written", "Written / live with catalog",
+                   "Metadata MB at end", "Metadata MB peak", "Total s"],
+                  [[r_[0], r_[1], _n(r_[2]), _n(r_[3]), _n(r_[4], 1), _n(r_[5]), _n(r_[11]), _n(r_[6], 2), _n(r_[7], 2), _n(r_[12], 2),
+                    _n(r_[8], 2) + "x" if r_[8] else "", _n(r_[13], 2), _n(r_[14], 2) + "x" if r_[14] else "", _n(r_[9], 3),
+                    _n(r_[15], 3), _n(r_[10], 1)] for r_ in sm])
+            how = sorted({r_[16] for r_ in sm if r_[16]})
+            if how:
+                note("Catalog MB written is " + " / ".join(how) + ".")
+            ph = q(f"""SELECT layout || ':' || policy, phase, n, wall_s, cpu_s, pg_cpu_s, net_in_bytes, net_out_bytes, net_loopback_bytes
+                       FROM r WHERE {W} AND op = 'phase_resources' AND policy IS NOT NULL""", ["pg_cpu_s", "phase"])
+            if ph:
+                h3("Where the time and compute went: commits, maintenance, queries")
+                ph.sort(key=lambda r_: (ORDER.index(r_[0]) if r_[0] in ORDER else 99, r_[1]))
+                table(["Layout:policy", "Phase", "Times", "Wall s", "Client CPU s", "Postgres CPU s", "Network in", "Network out", "Loopback"],
+                      [[a, b, c, _n(d, 2), _n(e, 2), _n(f, 2), _bytes(g), _bytes(h), _bytes(i)] for a, b, c, d, e, f, g, h, i in ph])
             last = q(f"""SELECT layout || ':' || policy, probe, wall_s * 1000, http_requests FROM r
                          WHERE {W} AND op = 'ingest_probe' AND wall_s IS NOT NULL
                          QUALIFY flush = max(flush) OVER (PARTITION BY layout, policy) ORDER BY 2, 1""", ["probe"])
@@ -608,6 +639,9 @@ def report(cfg, run_ids, out=None):
                             rss_peak_bytes, host_mem_peak_bytes, net_in_bytes, net_out_bytes, disk_read_bytes, disk_write_bytes,
                             pg_cpu_s, pg_rss_peak_bytes, work_dir_peak_bytes, host_cpus FROM r
                      WHERE {W} AND op = 'step_resources' ORDER BY ts""", ["host_cpu_avg_pct", "rss_peak_bytes"])
+        pgrows = q(f"""SELECT step, pg_wal_bytes, pg_commits, pg_rows_inserted, pg_rows_deleted, pg_blocks_read, pg_database_bytes
+                       FROM r WHERE {W} AND op = 'step_resources' AND pg_wal_bytes IS NOT NULL ORDER BY ts""", ["pg_wal_bytes"])
+        pgst = dict(q(f"SELECT step, pg_exec_ms FROM r WHERE {W} AND op = 'step_resources' AND pg_exec_ms IS NOT NULL", ["pg_exec_ms"]))
         if rows:
             h2("Resource use on this client, step by step",
                "What did each step cost the machine that ran it: processor, memory, network, disk, and the catalog server?")
@@ -617,10 +651,18 @@ def report(cfg, run_ids, out=None):
                  f"= CPU seconds divided by duration. Postgres columns cover Postgres processes on this machine only. "
                  f"The full time series is in records.parquet as op = 'resource_sample'.")
             table(["Step", "Profile", "Duration s", "Tool CPU s", "Cores busy", "Cores busy (peak)", "Host CPU % avg", "Host CPU % peak",
-                   "Tool memory peak", "Host memory peak", "Network in", "Network out", "Disk read", "Disk written",
+                   "Tool memory peak", "Host memory peak", "Network in (no loopback)", "Network out (no loopback)", "Disk read", "Disk written",
                    "Postgres CPU s", "Postgres memory peak", "Work dir peak"],
                   [[r_[0], r_[2], _n(r_[3]), _n(r_[4]), _n(r_[5], 2), _n(r_[6], 2), _n(r_[7], 0), _n(r_[8], 0), _bytes(r_[9]), _bytes(r_[10]),
                     _bytes(r_[11]), _bytes(r_[12]), _bytes(r_[13]), _bytes(r_[14]), _n(r_[15]), _bytes(r_[16]), _bytes(r_[17])] for r_ in rows])
+            if pgrows:
+                h3("What the catalog database did, from Postgres's own statistics")
+                note("Asked of the server, so it holds wherever Postgres runs. WAL is everything the server wrote in the "
+                     "step (all databases). Statement time needs pg_stat_statements; blank means it is not installed.")
+                table(["Step", "WAL written", "Commits", "Rows inserted", "Rows deleted", "Blocks read from disk",
+                       "Statement time s", "Database size at end"],
+                      [[a, _bytes(b), _n(c), _n(d), _n(e), _n(f), _n(pgst[a] / 1000, 2) if a in pgst else "", _bytes(g)]
+                       for a, b, c, d, e, f, g in pgrows])
 
     # ---- clients side by side
     if len(run_ids) > 1:
